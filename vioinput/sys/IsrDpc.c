@@ -34,6 +34,7 @@
 #include "IsrDpc.tmh"
 #endif
 
+// Enable callbacks for the two existing queues; do not change the IRQ mode.
 static VOID VIOInputEnableInterrupt(PINPUT_DEVICE pContext)
 {
     TraceEvents(TRACE_LEVEL_INFORMATION, DBG_INTERRUPT, "--> %s enable\n", __FUNCTION__);
@@ -45,18 +46,25 @@ static VOID VIOInputEnableInterrupt(PINPUT_DEVICE pContext)
 
     if (pContext->EventQ)
     {
-        virtqueue_enable_cb(pContext->EventQ);
+        if (!virtqueue_enable_cb(pContext->EventQ))
+        {
+            WdfInterruptQueueDpcForIsr(pContext->QueuesInterrupt);
+        }
         virtqueue_kick(pContext->EventQ);
     }
     if (pContext->StatusQ)
     {
-        virtqueue_enable_cb(pContext->StatusQ);
+        if (!virtqueue_enable_cb(pContext->StatusQ))
+        {
+            WdfInterruptQueueDpcForIsr(pContext->QueuesInterrupt);
+        }
         virtqueue_kick(pContext->StatusQ);
     }
 
     TraceEvents(TRACE_LEVEL_INFORMATION, DBG_INTERRUPT, "<-- %s enable\n", __FUNCTION__);
 }
 
+// Disable callbacks without accessing a queue that has not been created.
 static VOID VIOInputDisableInterrupt(PINPUT_DEVICE pContext)
 {
     TraceEvents(TRACE_LEVEL_INFORMATION, DBG_INTERRUPT, "--> %s disable\n", __FUNCTION__);
@@ -78,8 +86,10 @@ static VOID VIOInputDisableInterrupt(PINPUT_DEVICE pContext)
     TraceEvents(TRACE_LEVEL_INFORMATION, DBG_INTERRUPT, "<-- %s disable\n", __FUNCTION__);
 }
 
-NTSTATUS
-VIOInputInterruptEnable(IN WDFINTERRUPT Interrupt, IN WDFDEVICE AssociatedDevice)
+// Enable device queue notifications through the existing WDF interrupt.
+NTSTATUS VIOInputInterruptEnable(
+    IN WDFINTERRUPT Interrupt,
+    IN WDFDEVICE AssociatedDevice)
 {
     UNREFERENCED_PARAMETER(AssociatedDevice);
 
@@ -89,8 +99,10 @@ VIOInputInterruptEnable(IN WDFINTERRUPT Interrupt, IN WDFDEVICE AssociatedDevice
     return STATUS_SUCCESS;
 }
 
-NTSTATUS
-VIOInputInterruptDisable(IN WDFINTERRUPT Interrupt, IN WDFDEVICE AssociatedDevice)
+// Disable device queue notifications through the existing WDF interrupt.
+NTSTATUS VIOInputInterruptDisable(
+    IN WDFINTERRUPT Interrupt,
+    IN WDFDEVICE AssociatedDevice)
 {
     UNREFERENCED_PARAMETER(AssociatedDevice);
 
@@ -100,20 +112,20 @@ VIOInputInterruptDisable(IN WDFINTERRUPT Interrupt, IN WDFDEVICE AssociatedDevic
     return STATUS_SUCCESS;
 }
 
-BOOLEAN
-VIOInputInterruptIsr(IN WDFINTERRUPT Interrupt, IN ULONG MessageID)
+// Only identify our interrupt and schedule deferred queue work in the ISR.
+BOOLEAN VIOInputInterruptIsr(
+    IN WDFINTERRUPT Interrupt,
+    IN ULONG MessageID)
 {
     PINPUT_DEVICE pContext = GetDeviceContext(WdfInterruptGetDevice(Interrupt));
     WDF_INTERRUPT_INFO info;
     BOOLEAN serviced;
 
-    TraceEvents(TRACE_LEVEL_VERBOSE, DBG_INTERRUPT, "--> %s\n", __FUNCTION__);
-
+    UNREFERENCED_PARAMETER(MessageID);
     WDF_INTERRUPT_INFO_INIT(&info);
     WdfInterruptGetInfo(Interrupt, &info);
 
-    // Schedule a DPC if the device is using message-signaled interrupts, or
-    // if the device ISR status is enabled.
+    // A shared legacy interrupt must actually belong to this device.
     if (info.MessageSignaled || VirtIOWdfGetISRStatus(&pContext->VDevice))
     {
         WdfInterruptQueueDpcForIsr(Interrupt);
@@ -124,46 +136,107 @@ VIOInputInterruptIsr(IN WDFINTERRUPT Interrupt, IN ULONG MessageID)
         serviced = FALSE;
     }
 
-    TraceEvents(TRACE_LEVEL_VERBOSE, DBG_INTERRUPT, "<-- %s\n", __FUNCTION__);
     return serviced;
 }
 
+// Drain bounded batches and close notification races; complete output requests outside all locks.
 VOID VIOInputQueuesInterruptDpc(IN WDFINTERRUPT Interrupt, IN WDFOBJECT AssociatedObject)
 {
-    WDFDEVICE Device = WdfInterruptGetDevice(Interrupt);
-    PINPUT_DEVICE pContext = GetDeviceContext(Device);
+    PINPUT_DEVICE pContext = GetDeviceContext(WdfInterruptGetDevice(Interrupt));
     PVIRTIO_INPUT_EVENT pEvent;
-    PVIRTIO_INPUT_EVENT_WITH_REQUEST pEventReq;
+    PVOID cookie;
+    WDFREQUEST request;
     UINT len;
+    ULONG invalidEvents = 0, repostFailures = 0, budget = 256;
+    BOOLEAN reschedule = FALSE, more;
+    NTSTATUS status;
+    UNREFERENCED_PARAMETER(AssociatedObject);
 
-    TraceEvents(TRACE_LEVEL_VERBOSE, DBG_DPC, "--> %s\n", __FUNCTION__);
-
-    WdfSpinLockAcquire(pContext->EventQLock);
-    while ((pEvent = virtqueue_get_buf(pContext->EventQ, &len)) != NULL)
+    if (!InterlockedCompareExchange(&pContext->QueuesRunning, 0, 0))
     {
-        // translate event to a HID report and complete a pending HID request
-        ProcessInputEvent(pContext, pEvent);
-
-        // add the buffer back to the queue
-        VIOInputAddInBuf(pContext->EventQ,
-                         pEvent,
-                         VirtIOWdfDeviceGetPhysicalAddress(&pContext->VDevice.VIODevice, pEvent));
+        return;
+    }
+    WdfSpinLockAcquire(pContext->EventQLock);
+    while (pContext->EventQ)
+    {
+        virtqueue_disable_cb(pContext->EventQ);
+        while (budget && (pEvent = virtqueue_get_buf(pContext->EventQ, &len)) != NULL)
+        {
+            --budget;
+            if (len == sizeof(*pEvent))
+            {
+                ProcessInputEvent(pContext, pEvent);
+            }
+            else
+            {
+                ++invalidEvents;
+            }
+            status = VIOInputAddInBuf(pContext->EventQ, pEvent,
+                                     VirtIOWdfDeviceGetPhysicalAddress(&pContext->VDevice.VIODevice, pEvent));
+            if (!NT_SUCCESS(status))
+            {
+                pContext->EventQMemBlock->return_slice(pContext->EventQMemBlock, pEvent);
+                ++repostFailures;
+            }
+        }
+        if (virtqueue_enable_cb(pContext->EventQ))
+        {
+            break;
+        }
+        if (!budget)
+        {
+            reschedule = TRUE;
+            break;
+        }
     }
     WdfSpinLockRelease(pContext->EventQLock);
-
-    WdfSpinLockAcquire(pContext->StatusQLock);
-    while ((pEventReq = virtqueue_get_buf(pContext->StatusQ, &len)) != NULL)
+    if (invalidEvents || repostFailures)
     {
-        // complete the pending request
-        if (pEventReq->Request != NULL)
-        {
-            WdfRequestComplete(pEventReq->Request, STATUS_SUCCESS);
-        }
-
-        // free the buffer
-        pContext->StatusQMemBlock->return_slice(pContext->StatusQMemBlock, pEventReq);
+        TraceEvents(TRACE_LEVEL_WARNING, DBG_DPC,
+                    "Input completion errors\ninvalid_events=%lu\nrepost_failures=%lu\n",
+                    invalidEvents, repostFailures);
     }
-    WdfSpinLockRelease(pContext->StatusQLock);
 
-    TraceEvents(TRACE_LEVEL_VERBOSE, DBG_DPC, "<-- %s\n", __FUNCTION__);
+    budget = 64;
+    for (;;)
+    {
+        WdfSpinLockAcquire(pContext->StatusQLock);
+        if (!pContext->StatusQ)
+        {
+            WdfSpinLockRelease(pContext->StatusQLock);
+            break;
+        }
+        virtqueue_disable_cb(pContext->StatusQ);
+        cookie = budget ? virtqueue_get_buf(pContext->StatusQ, &len) : NULL;
+        if (!cookie)
+        {
+            more = !virtqueue_enable_cb(pContext->StatusQ);
+            WdfSpinLockRelease(pContext->StatusQLock);
+            if (more && budget)
+            {
+                continue; // a used entry arrived between draining and rearming
+            }
+            reschedule = reschedule || more;
+            break;
+        }
+        --budget;
+        request = NULL;
+        if (!VIOInputHapticsCompleteLocked(pContext, cookie, &request))
+        {
+            PVIRTIO_INPUT_EVENT_WITH_REQUEST legacy = cookie;
+            request = legacy->Request;
+            legacy->Request = NULL;
+            pContext->StatusQMemBlock->return_slice(pContext->StatusQMemBlock, cookie);
+        }
+        WdfSpinLockRelease(pContext->StatusQLock);
+        if (request)
+        {
+            // used completion returns DMA ownership, not proof of Android playback.
+            WdfRequestComplete(request, STATUS_SUCCESS);
+        }
+    }
+    if (reschedule && InterlockedCompareExchange(&pContext->QueuesRunning, 0, 0))
+    {
+        WdfInterruptQueueDpcForIsr(Interrupt);
+    }
 }
