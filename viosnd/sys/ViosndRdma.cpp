@@ -231,57 +231,21 @@ VOID ViosndRdmaFree(_Inout_ PVIOSND_RDMA Rdma, _In_opt_ PVOID Va, _In_ SIZE_T Si
         return;
     }
 
-    ULONG foundRegion = VIOSND_RDMA_MAX_REGIONS;
-    ULONG foundStart = 0;
-    ULONG foundPages = 0;
-    BOOLEAN cleared = FALSE;
-
     KeAcquireSpinLock(&Rdma->Lock, &irql);
     for (ULONG i = 0; i < Rdma->RegionCount; ++i)
     {
         PVIOSND_RDMA_REGION region = &Rdma->Regions[i];
         PUCHAR base = (PUCHAR)region->BaseVA;
         SIZE_T span = (SIZE_T)region->Pages * PAGE_SIZE;
-        ULONG start;
 
         if ((PUCHAR)Va < base || (PUCHAR)Va >= base + span)
         {
             continue;
         }
-        start = (ULONG)(((PUCHAR)Va - base) / PAGE_SIZE);
-        foundRegion = i;
-        foundStart = start;
-        foundPages = region->Pages;
-        /* RtlClearBits does not range-check in a free build, so a Size larger than what was
-         * allocated here would clear bits past the end of the bitmap buffer -- corrupting the
-         * pool heap rather than the audio. Every caller pairs the block's own rounded size with
-         * its own pointer, so this cannot fire today; when it does, the allocation it belongs to
-         * is what is wrong, and losing the pages is the cheaper half of that. */
-        if (pages <= region->Pages - start)
-        {
-            RtlClearBits(&region->Bitmap, start, pages);
-            cleared = TRUE;
-        }
+        RtlClearBits(&region->Bitmap, (ULONG)(((PUCHAR)Va - base) / PAGE_SIZE), pages);
         break;
     }
     KeReleaseSpinLock(&Rdma->Lock, irql);
-
-    if (!cleared)
-    {
-        /* Silence here means pages that never come back and no way to tell from the outside. */
-        if (foundRegion == VIOSND_RDMA_MAX_REGIONS)
-        {
-            DbgPrint("viosnd rdmapool: free of %p (%u pages) matches no region; leaked\n", Va, pages);
-        }
-        else
-        {
-            DbgPrint("viosnd rdmapool: free of %u pages at +%u overruns region %u (%u pages); leaked\n",
-                     pages,
-                     foundStart,
-                     foundRegion,
-                     foundPages);
-        }
-    }
     /* Regions are kept once taken: a device that just freed a buffer is very
      * likely about to want one the same size, and handing the pages back only
      * to ask for them again invites another client to take the gap. They go
