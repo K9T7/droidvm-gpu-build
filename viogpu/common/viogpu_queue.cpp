@@ -38,6 +38,51 @@ extern "C" UCHAR __ImageBase;
 #include "viogpu_queue.tmh"
 #endif
 
+static VioGpuNativeTimingState g_VioGpuNativeTiming = {};
+static volatile LONG64 g_VioGpuNativeTimingPacket = 0;
+/* Dedicated Release-WPP diagnostic. TRACE_ALL alone never enables it. */
+__declspec(code_seg(".text")) bool VioGpuNativeTimingEnabled()
+{
+#if DBG
+    return false;
+#else
+    return g_VioGpuNativeTiming.Phase != 3 &&
+           WPP_LEVEL_FLAGS_ENABLED(TRACE_LEVEL_INFORMATION, TRACE_NATIVE_TIMING) != 0;
+#endif
+}
+struct VioGpuNativeTimingOs
+{
+    static bool enabled() { return VioGpuNativeTimingEnabled(); }
+    static int load(volatile int *p) { return static_cast<int>(InterlockedCompareExchange(reinterpret_cast<volatile LONG *>(p), 0, 0)); }
+    static int cas(volatile int *p, int next, int old) { return static_cast<int>(InterlockedCompareExchange(reinterpret_cast<volatile LONG *>(p), next, old)); }
+    static int increment(volatile int *p) { return static_cast<int>(InterlockedIncrement(reinterpret_cast<volatile LONG *>(p))); }
+    static unsigned long long clock(unsigned long long *hz)
+    {
+        LARGE_INTEGER frequency;
+        const auto qpc = KeQueryPerformanceCounter(hz != NULL ? &frequency : NULL).QuadPart;
+        if (hz != NULL) *hz = frequency.QuadPart > 0 ? static_cast<ULONGLONG>(frequency.QuadPart) : 0;
+        return qpc > 0 ? static_cast<ULONGLONG>(qpc) : 0;
+    }
+    static unsigned int irql() { return KeGetCurrentIrql(); }
+    static void write(const VioGpuNativeTimingRecord &r)
+    {
+#if !DBG
+        VioGpuNativeTimingWpp("GNT1 e=%u st=%u qpc=%I64u hz=%I64u start=%I64u irql=%u skip=%u pkt=%I64u buf=%I64x alloc=%I64x ad=%I64x gen=%I64u cmd=%u r=%u gs=%I64u op=%I64u f=%I64u ctx=%u ring=%u fl=%u d=%u did=%u w=%u q=%u status=%u",
+            r.Event, r.Stage, r.Qpc, r.Frequency, r.StartQpc, r.Irql, r.ArmingSkips,
+            r.Id.Packet, r.Id.Buffer, r.Id.Allocation, r.Id.Adapter, r.Id.Generation,
+            r.Id.Command, r.Id.Resource, r.Id.GuestSequence, r.Id.HostOperation,
+            r.Id.Fence, r.Id.Context, r.Id.Ring, r.Id.Flags, r.Id.Descriptor,
+            r.Id.DescriptorId, r.Id.Wrap, r.Id.Queue, r.Id.Status);
+#else
+        UNREFERENCED_PARAMETER(r);
+#endif
+    }
+};
+__declspec(code_seg(".text")) void VioGpuNativeTimingEmit(unsigned int stage, const VioGpuNativeTimingId &id)
+{
+    VioGpuNativeTimingCapture<VioGpuNativeTimingOs>(g_VioGpuNativeTiming).emit(stage, id);
+}
+
 BOOLEAN VioGpuArmVbufferTerminalCallbacks(_Inout_ PGPU_VBUFFER buffer)
 {
     if (buffer == NULL)
@@ -405,6 +450,13 @@ VOID CtrlQueue::CompleteNativeAhbOperation(PVOID context)
     VIOGPU_NATIVE_AHB_COMPLETION completion = pending->Completion;
     PVOID callerContext = pending->Context;
     UINT resourceId = pending->ResourceId;
+    if (VioGpuNativeTimingEnabled() && buffer->timing.Packet != 0)
+    {
+        auto id = buffer->timing;
+        id.HostOperation = result == VioGpuHostContextConfirmed ? sequence : 0;
+        id.Status = static_cast<UINT>(result);
+        VioGpuNativeTimingEmit(VioGpuTimingNativeResponse, id);
+    }
     delete pending;
     // Keep the terminal claim until the caller has finished. Reset teardown
     // must not retire the buffer/adapter while its completion still runs.
@@ -1391,6 +1443,34 @@ BOOLEAN CtrlQueue::AttachBacking(UINT res_id, PGPU_MEM_ENTRY ents, UINT nents)
 
 PAGED_CODE_SEG_END
 
+int CtrlQueue::QueueSynchronousBuffer(PGPU_VBUFFER buf, volatile LONG64 *epoch, LONG64 expected)
+{
+    // A full ring has not accepted this descriptor. Wait for the DPC to free
+    // space without holding the queue spin lock, then retry the same buffer.
+    // The caller still owns it and keeps its original completion callback.
+    // In particular, temporary pressure must not turn a paging Unref into a
+    // hardware reset while already completed descriptors await their DPC.
+    if (KeGetCurrentIrql() != PASSIVE_LEVEL)
+        return -1;
+    const ULONGLONG started = KeQueryInterruptTime();
+    const ULONGLONG budget = 10ULL * 1000 * 1000; // One second, including retries.
+    for (;;)
+    {
+        if (VioGpuReadSynchronousEpochState(epoch) != expected)
+            return -1;
+        const int result = QueueBuffer(buf);
+        if (result != -ENOSPC)
+            return result;
+        const ULONGLONG elapsed = KeQueryInterruptTime() - started;
+        if (elapsed >= budget || VioGpuReadSynchronousEpochState(epoch) != expected)
+            return -ENOSPC;
+        LARGE_INTEGER timeout;
+        timeout.QuadPart = -static_cast<LONGLONG>(budget - elapsed);
+        if (KeWaitForSingleObject(&m_SynchronousQueueSpace, Executive, KernelMode, FALSE, &timeout) != STATUS_SUCCESS)
+            return -ENOSPC;
+    }
+}
+
 BOOLEAN CtrlQueue::SubmitSynchronousLocked(PGPU_VBUFFER buf, _Out_ PBOOLEAN release_buffer)
 {
     BOOLEAN submitted = FALSE;
@@ -1419,7 +1499,7 @@ __declspec(noinline) BOOLEAN CtrlQueue::SubmitSynchronousLocked(PGPU_VBUFFER buf
     buf->complete_ctx = &buf->completion_event;
     buf->auto_release = false;
 
-    if (QueueBuffer(buf) < 0)
+    if (QueueSynchronousBuffer(buf, &m_SynchronousEpochState, requestEpochState) < 0)
     {
         buf->complete_cb = NULL;
         buf->complete_ctx = NULL;
@@ -1500,7 +1580,7 @@ __declspec(noinline) BOOLEAN CtrlQueue::SubmitNativeSynchronousLocked(PGPU_VBUFF
     buf->complete_ctx = &buf->completion_event;
     buf->auto_release = false;
 
-    if (QueueBuffer(buf) < 0)
+    if (QueueSynchronousBuffer(buf, &m_NativeSynchronousEpochState, requestEpochState) < 0)
     {
         buf->complete_cb = NULL;
         buf->complete_ctx = NULL;
@@ -1942,6 +2022,125 @@ VIOGPU_HOST_CONTEXT_RESULT CtrlQueue::PageNativeAhbSynchronous(UINT resourceId, 
         PoisonSynchronousRequests();
     if (releaseBuffer)
         ReleaseBuffer(buffer);
+    EndSynchronousRequest();
+    return result;
+}
+
+VIOGPU_HOST_CONTEXT_RESULT CtrlQueue::QueryNativeBltSynchronous(UINT resourceId, ULONGLONG cookie,
+                                                               BOOLEAN negotiated, VIOGPU_NATIVE_BLT_IDENTITY *identity)
+{
+    PAGED_CODE();
+    if (identity == NULL) return VioGpuHostContextNotSubmitted;
+    RtlZeroMemory(identity, sizeof(*identity));
+    if (!negotiated || resourceId == 0 || cookie == 0 || !BeginSynchronousRequest())
+        return VioGpuHostContextNotSubmitted;
+    auto response = static_cast<VIOGPU_NATIVE_BLT_IDENTITY *>(m_pBuf->AllocateMemory(sizeof(*identity)));
+    PGPU_VBUFFER buffer = NULL;
+    auto command = response == NULL ? NULL : static_cast<VIOGPU_NATIVE_BLT_QUERY *>(
+        AllocCmdResp(&buffer, sizeof(VIOGPU_NATIVE_BLT_QUERY), response, sizeof(*response)));
+    if (command == NULL)
+    {
+        if (response != NULL) m_pBuf->FreeMemory(response);
+        EndSynchronousRequest();
+        return VioGpuHostContextNotSubmitted;
+    }
+    RtlZeroMemory(command, sizeof(*command));
+    RtlZeroMemory(response, sizeof(*response));
+    command->Header.Type = VIOGPU_NATIVE_BLT_QUERY_COMMAND;
+    command->ResourceId = resourceId;
+    command->Cookie = cookie;
+    BOOLEAN releaseBuffer = FALSE, submitted = FALSE;
+    const BOOLEAN done = SubmitSynchronousLocked(buffer, &releaseBuffer, &submitted);
+    VIOGPU_HOST_CONTEXT_RESULT result = submitted ? VioGpuHostContextUnknown : VioGpuHostContextNotSubmitted;
+    if (done && buffer->response_size == sizeof(*response) &&
+        VioGpuNativeBltPlainHeader(response->Header, VIOGPU_NATIVE_BLT_IDENTITY_RESPONSE) &&
+        response->ResourceId == resourceId && response->Cookie == cookie && response->Incarnation != 0 &&
+        response->HostResetGeneration != 0 &&
+        ((response->Kind == 1 && response->BufferId == 0) || (response->Kind == 2 && response->BufferId != 0)))
+    {
+        *identity = *response;
+        result = VioGpuHostContextConfirmed;
+    }
+    else if (done && buffer->response_size == sizeof(GPU_CTRL_HDR) &&
+             IsPlainControlErrorResponse(reinterpret_cast<PGPU_CTRL_HDR>(&response->Header)))
+        result = VioGpuHostContextRejected;
+    else if (done)
+        PoisonSynchronousRequests();
+    if (releaseBuffer) ReleaseBuffer(buffer);
+    EndSynchronousRequest();
+    return result;
+}
+
+VIOGPU_HOST_CONTEXT_RESULT CtrlQueue::CopyNativeBltSynchronous(const VIOGPU_NATIVE_BLT_COMMAND *request,
+                                                              const VIOGPU_NATIVE_BLT_REGION *regions,
+                                                              BOOLEAN negotiated, VIOGPU_NATIVE_BLT_RESPONSE *completed,
+                                                              UINT *rejectionType)
+{
+    PAGED_CODE();
+    if (rejectionType != NULL) *rejectionType = 0;
+    if (completed == NULL) return VioGpuHostContextNotSubmitted;
+    RtlZeroMemory(completed, sizeof(*completed));
+    VIOGPU_NATIVE_BLT_TRANSFER_BYTES expected = {};
+    if (!negotiated || !VioGpuNativeBltValidateCommand(request, regions, &expected) || !BeginSynchronousRequest())
+        return VioGpuHostContextNotSubmitted;
+    const UINT commandSize = sizeof(*request) + request->RegionCount * sizeof(VIOGPU_NATIVE_BLT_REGION);
+    auto response = static_cast<VIOGPU_NATIVE_BLT_RESPONSE *>(m_pBuf->AllocateMemory(sizeof(*completed)));
+    PGPU_VBUFFER buffer = NULL;
+    auto command = response == NULL ? NULL : static_cast<VIOGPU_NATIVE_BLT_HEADER *>(
+        AllocCmdResp(&buffer, sizeof(VIOGPU_NATIVE_BLT_HEADER), response, sizeof(*response)));
+    if (command == NULL)
+    {
+        if (response != NULL) m_pBuf->FreeMemory(response);
+        EndSynchronousRequest();
+        return VioGpuHostContextNotSubmitted;
+    }
+    // GetBuf has only 96 inline bytes. The existing control SG builder emits
+    // buf then data_buf, so put the fixed header inline and own the remaining
+    // command plus every clip in this vbuffer until completion/cancellation.
+    const UINT bodySize = commandSize - sizeof(*command);
+    buffer->data_buf = m_pBuf->AllocateMemoryUninitialized(bodySize);
+    if (buffer->data_buf == NULL)
+    {
+        ReleaseBuffer(buffer);
+        EndSynchronousRequest();
+        return VioGpuHostContextNotSubmitted;
+    }
+    buffer->data_size = bodySize;
+    *command = request->Header;
+    const UINT fixedBodySize = sizeof(*request) - sizeof(*command);
+    RtlCopyMemory(buffer->data_buf, reinterpret_cast<const unsigned char *>(request) + sizeof(*command), fixedBodySize);
+    if (request->RegionCount != 0)
+        RtlCopyMemory(static_cast<unsigned char *>(buffer->data_buf) + fixedBodySize,
+                      regions, request->RegionCount * sizeof(*regions));
+    RtlZeroMemory(response, sizeof(*response));
+    BOOLEAN releaseBuffer = FALSE, submitted = FALSE;
+    const BOOLEAN done = SubmitSynchronousLocked(buffer, &releaseBuffer, &submitted);
+    VIOGPU_HOST_CONTEXT_RESULT result = submitted ? VioGpuHostContextUnknown : VioGpuHostContextNotSubmitted;
+    if (done && buffer->response_size == sizeof(*response) &&
+        VioGpuNativeBltPlainHeader(response->Header, VIOGPU_NATIVE_BLT_COPY_RESPONSE) &&
+        response->Cookie == request->Cookie && response->HostResetGeneration == request->HostResetGeneration &&
+        response->SourceIncarnation == request->Source.Incarnation &&
+        response->DestinationIncarnation == request->Destination.Incarnation &&
+        response->CopiedBytes == expected.Copied && response->UploadedBytes == expected.Uploaded &&
+        response->ReadbackBytes == expected.Readback)
+    {
+        *completed = *response;
+        result = VioGpuHostContextConfirmed;
+    }
+    else if (done && buffer->response_size == sizeof(GPU_CTRL_HDR) &&
+             VioGpuNativeBltPlainHeader(response->Header, response->Header.Type) &&
+             (response->Header.Type == VIRTIO_GPU_RESP_ERR_OUT_OF_MEMORY ||
+              response->Header.Type == VIRTIO_GPU_RESP_ERR_INVALID_RESOURCE_ID ||
+              response->Header.Type == VIRTIO_GPU_RESP_ERR_INVALID_PARAMETER))
+    {
+        // Only these admission errors guarantee no destination mutation. An
+        // UNSPEC can follow a partial GPU write or uncertain Android submit.
+        if (rejectionType != NULL) *rejectionType = response->Header.Type;
+        result = VioGpuHostContextRejected;
+    }
+    else if (done)
+        PoisonSynchronousRequests();
+    if (releaseBuffer) ReleaseBuffer(buffer);
     EndSynchronousRequest();
     return result;
 }
@@ -3462,13 +3661,19 @@ PGPU_VBUFFER CtrlQueue::PrepareNativeSubmit(UINT context_id, const void *command
 BOOLEAN CtrlQueue::RefreshNativeSubmit(PGPU_VBUFFER buf, const void *command, UINT command_size, BOOLEAN resize)
 {
     if (buf == NULL || command == NULL || command_size == 0 || buf->size != sizeof(GPU_CMD_SUBMIT_3D) ||
-        buf->data_buf == NULL || (!resize && buf->data_size != command_size))
+        buf->buf == NULL || buf->data_buf == NULL || buf->native_submit_host_fence != 0 ||
+        (!resize && buf->data_size != command_size))
     {
         return FALSE;
     }
 
     PGPU_CMD_SUBMIT_3D submit = reinterpret_cast<PGPU_CMD_SUBMIT_3D>(buf->buf);
-    if (submit->hdr.type != VIRTIO_GPU_CMD_SUBMIT_3D || submit->size != buf->data_size)
+    /* QueueNativeSubmit remaps the copied GEM timestamp when ownership passes
+     * to the serialized native queue. Even a same-size refresh must not undo
+     * that mapping while this packet is deferred or visible to the host. */
+    if (submit->hdr.type != VIRTIO_GPU_CMD_SUBMIT_3D || submit->size != buf->data_size ||
+        submit->hdr.fence_id != 0 || buf->native_submit_link.Flink != &buf->native_submit_link ||
+        buf->native_submit_link.Blink != &buf->native_submit_link)
     {
         return FALSE;
     }
@@ -3476,9 +3681,6 @@ BOOLEAN CtrlQueue::RefreshNativeSubmit(PGPU_VBUFFER buf, const void *command, UI
     if (resize && command_size != buf->data_size)
     {
         /* Only the dispatch owner may grow a not-yet-issued packet. */
-        if (submit->hdr.fence_id != 0 || buf->native_submit_link.Flink != &buf->native_submit_link ||
-            buf->native_submit_link.Blink != &buf->native_submit_link)
-            return FALSE;
         PVOID payload = m_pBuf->AllocateMemoryUninitialized(command_size);
         if (payload == NULL)
             return FALSE;
@@ -3515,14 +3717,21 @@ int CtrlQueue::QueueNativeSubmit(PGPU_VBUFFER buf, ULONGLONG fence_id)
      * reclaim this VioGpuBuf after the caller entered the function but before
      * it acquired m_NativeSubmitLock. */
     if (fence_id == 0 || fence_id > MAXUINT || buf->size != sizeof(GPU_CMD_SUBMIT_3D) ||
-        m_NativeSubmitSequence == MAXULONGLONG)
+        buf->buf == NULL || buf->data_buf == NULL || buf->data_size < sizeof(MSM_CCMD_GEM_SUBMIT_REQ) ||
+        (buf->data_size & (sizeof(ULONG) - 1)) != 0 || buf->native_submit_host_fence != 0 ||
+        buf->native_submit_link.Flink != &buf->native_submit_link ||
+        buf->native_submit_link.Blink != &buf->native_submit_link ||
+        m_NativeSubmitSequence >= 0x7ffffffeULL)
     {
         KeReleaseSpinLock(&m_NativeSubmitLock, oldIrql);
         return -1;
     }
     PGPU_CMD_SUBMIT_3D submit = reinterpret_cast<PGPU_CMD_SUBMIT_3D>(buf->buf);
+    PMSM_CCMD_GEM_SUBMIT_REQ request = static_cast<PMSM_CCMD_GEM_SUBMIT_REQ>(buf->data_buf);
     if (submit->hdr.type != VIRTIO_GPU_CMD_SUBMIT_3D || submit->hdr.ctx_id == 0 || submit->size == 0 ||
-        submit->size != buf->data_size)
+        submit->size != buf->data_size || submit->hdr.fence_id != 0 ||
+        request->hdr.cmd != MSM_CCMD_GEM_SUBMIT || request->hdr.len != buf->data_size ||
+        request->queue_id == 0 || request->fence == 0)
     {
         KeReleaseSpinLock(&m_NativeSubmitLock, oldIrql);
         return -1;
@@ -3534,6 +3743,18 @@ int CtrlQueue::QueueNativeSubmit(PGPU_VBUFFER buf, ULONGLONG fence_id)
     buf->native_submit_host_fence = ++m_NativeSubmitSequence;
     submit->hdr.fence_id = buf->native_submit_host_fence;
     submit->hdr.ring_idx = 1;
+    /* Runtime child contexts share one host KGSL submitqueue. Their original
+     * UMD fences describe Render order, which may differ from this actual
+     * serialized publication order. Remap only the transport-owned copy;
+     * the WDDM submission retains the original UMD and VidSch completion IDs.
+     *
+     * The host biases this timestamp by +1 and KGSL compares signed modular
+     * distances. Keep the entire queue-object lifetime below the half range,
+     * including a newly created or long-idle host context whose last value is
+     * zero. Never recycle on cancellation, failure or backlog reset. Exhaustion
+     * stays refused until CtrlQueue object/PnP recreation establishes a fresh
+     * lifetime; empty backlog alone does not prove new host contexts. */
+    request->fence = static_cast<UINT>(buf->native_submit_host_fence);
 
     if (!IsListEmpty(&m_NativeSubmitBacklog))
     {
@@ -3784,11 +4005,64 @@ static BOOLEAN BuildControlSG(const GPU_VBUFFER *buf,
     return TRUE;
 }
 
+void CtrlQueue::RecordFirstQueueFailure(const GPU_VBUFFER *buf, ULONG stage, int result, ULONG queueFlags,
+                                        UINT capacity, UINT outCount, UINT inCount)
+{
+    /* Preserve the first refused synchronous enqueue, even when its bounded
+     * space wait later succeeds. This record alone is not a failed transaction.
+     * Asynchronous backlog pressure has its own retry path. */
+    if (buf == NULL || buf->synchronous_epoch_state == 0 ||
+        InterlockedCompareExchange(&m_QueueFailurePublication, 1, 0) != 0)
+    {
+        return;
+    }
+    VIOGPU_QUEUE_FAILURE_DIAGNOSTIC diagnostic = {};
+    diagnostic.Stage = stage;
+    diagnostic.Result = static_cast<ULONG>(result);
+    diagnostic.QueueFlags = queueFlags;
+    diagnostic.DescriptorCapacity = capacity;
+    diagnostic.OutCount = outCount;
+    diagnostic.InCount = inCount;
+    diagnostic.CommandBytes = buf->size > 0 ? static_cast<ULONG>(buf->size) : 0;
+    diagnostic.DataBytes = buf->data_size;
+    diagnostic.ResponseBytes = buf->resp_size > 0 ? static_cast<ULONG>(buf->resp_size) : 0;
+    diagnostic.EpochGeneration = VioGpuSynchronousGeneration(buf->synchronous_epoch_state);
+    const ULONGLONG time = KeQueryInterruptTime();
+    diagnostic.TimeLow = static_cast<ULONG>(time);
+    diagnostic.TimeHigh = static_cast<ULONG>(time >> 32);
+    /* Decode only after BuildControlSG proved the complete command is resident.
+     * An invalid SG must not cause another access fault in its diagnostic. */
+    if (stage == VioGpuQueueFailureAdd)
+    {
+        VIOGPU_SYNCHRONOUS_TIMEOUT_DIAGNOSTIC command = {};
+        VioGpuDecodeSynchronousTimeoutCommand(buf, &command);
+        diagnostic.Flags = command.Flags;
+        diagnostic.Type = command.Type;
+        diagnostic.ContextId = command.ContextId;
+        diagnostic.ResourceId = command.ResourceId;
+    }
+    m_FirstQueueFailure = diagnostic;
+    InterlockedExchange(&m_QueueFailurePublication, 2);
+}
+
+BOOLEAN CtrlQueue::GetFirstQueueFailure(VIOGPU_QUEUE_FAILURE_DIAGNOSTIC *diagnostic)
+{
+    if (diagnostic == NULL)
+        return FALSE;
+    RtlZeroMemory(diagnostic, sizeof(*diagnostic));
+    if (InterlockedCompareExchange(&m_QueueFailurePublication, 0, 0) != 2)
+        return FALSE;
+    *diagnostic = m_FirstQueueFailure;
+    return TRUE;
+}
+
 int CtrlQueue::QueueBuffer(PGPU_VBUFFER buf)
 {
     UINT capacity = ControlDescriptorCount(buf);
     if (capacity == 0 || m_pBuf == NULL)
     {
+        RecordFirstQueueFailure(buf, capacity == 0 ? VioGpuQueueFailureCapacity : VioGpuQueueFailurePool,
+                                VIOGPU_QUEUE_ERROR, 0, capacity, 0, 0);
         return VIOGPU_QUEUE_ERROR;
     }
 
@@ -3798,6 +4072,7 @@ int CtrlQueue::QueueBuffer(PGPU_VBUFFER buf)
     {
         if (KeGetCurrentIrql() > DISPATCH_LEVEL)
         {
+            RecordFirstQueueFailure(buf, VioGpuQueueFailureIrql, VIOGPU_QUEUE_ERROR, 0, capacity, 0, 0);
             return VIOGPU_QUEUE_ERROR;
         }
         sg = static_cast<VirtIOBufferDescriptor *>(ExAllocatePoolUninitialized(NonPagedPoolNx,
@@ -3805,6 +4080,7 @@ int CtrlQueue::QueueBuffer(PGPU_VBUFFER buf)
                                                                                'sCGV'));
         if (sg == NULL)
         {
+            RecordFirstQueueFailure(buf, VioGpuQueueFailureSgAllocation, VIOGPU_QUEUE_ERROR, 0, capacity, 0, 0);
             return VIOGPU_QUEUE_ERROR;
         }
     }
@@ -3818,12 +4094,50 @@ int CtrlQueue::QueueBuffer(PGPU_VBUFFER buf)
         Lock(&savedIrql);
         // Direct AddBuf copies the SG values into the negotiated virtqueue.
         // It refuses a full/smaller queue without retaining this temporary SG.
+        const bool trace = VioGpuNativeTimingEnabled();
+        VioGpuNativeTimingId traceId = {};
+        if (trace)
+        {
+            traceId.Descriptor = traceId.DescriptorId = 0xffffffffU;
+            VioGpuTimingDecode(buf->buf, static_cast<UINT>(buf->size), &traceId);
+            traceId.Packet = static_cast<ULONGLONG>(InterlockedIncrement64(&g_VioGpuNativeTimingPacket));
+            traceId.Buffer = reinterpret_cast<ULONG_PTR>(buf);
+            if (traceId.Generation == 0)
+                traceId.Generation = VioGpuSynchronousGeneration(VioGpuReadSynchronousEpochState(&m_SynchronousEpochState));
+            // Existing queue lock prevents another AddBuf/GetBuf/reset between
+            // this read-only snapshot and real publication. Packed head and
+            // buffer-id differ; wrap includes a packed-format tag.
+            SnapshotTimingHead(&traceId);
+            buf->timing = traceId;
+            // Host polling may observe the publication before AddBuf returns.
+            // Only this pre-Add marker is a lower clock bracket for decode.
+            VioGpuNativeTimingEmit(VioGpuTimingQueueAttempt, traceId);
+        }
         ret = AddBuf(sg, outcnt, incnt, buf, NULL, 0);
         if (ret >= 0)
         {
+            if (trace)
+            {
+                VioGpuNativeTimingEmit(VioGpuTimingPublish, traceId);
+                VioGpuNativeTimingEmit(VioGpuTimingKickBegin, traceId);
+            }
             Kick();
+            if (trace) VioGpuNativeTimingEmit(VioGpuTimingKickEnd, traceId);
+        }
+        else
+        {
+            // Clear under the same lock as GetBuf. A completion between this
+            // attempt and the waiter entering KeWait must remain signaled.
+            if (ret == -ENOSPC)
+                KeClearEvent(&m_SynchronousQueueSpace);
+            RecordFirstQueueFailure(buf, VioGpuQueueFailureAdd, ret, ReadQueueDiagnosticFlags(),
+                                    capacity, outcnt, incnt);
         }
         Unlock(savedIrql);
+    }
+    else
+    {
+        RecordFirstQueueFailure(buf, VioGpuQueueFailureSgBuild, VIOGPU_QUEUE_ERROR, 0, capacity, outcnt, incnt);
     }
     if (sg != inlineSg)
     {
@@ -3832,7 +4146,7 @@ int CtrlQueue::QueueBuffer(PGPU_VBUFFER buf)
     return ret;
 }
 
-PGPU_VBUFFER CtrlQueue::DequeueBuffer(_Out_ UINT *len)
+__declspec(noinline) PGPU_VBUFFER CtrlQueue::DequeueBuffer(_Out_ UINT *len)
 {
     DbgPrint(TRACE_LEVEL_VERBOSE, ("---> %s\n", __FUNCTION__));
 
@@ -3840,6 +4154,17 @@ PGPU_VBUFFER CtrlQueue::DequeueBuffer(_Out_ UINT *len)
     KIRQL SavedIrql;
     Lock(&SavedIrql);
     buf = (PGPU_VBUFFER)GetBuf(len);
+    if (buf != NULL)
+    {
+        if (VioGpuNativeTimingEnabled() && buf->timing.Packet != 0)
+        {
+            auto id = buf->timing;
+            if (*len >= sizeof(GPU_CTRL_HDR) && buf->resp_size >= static_cast<int>(sizeof(GPU_CTRL_HDR)))
+                id.Status = reinterpret_cast<PGPU_CTRL_HDR>(buf->resp_buf)->type;
+            VioGpuNativeTimingEmit(VioGpuTimingResponse, id);
+        }
+        KeSetEvent(&m_SynchronousQueueSpace, IO_NO_INCREMENT, FALSE);
+    }
     Unlock(SavedIrql);
     if (buf == NULL)
     {

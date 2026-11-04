@@ -83,6 +83,10 @@ inline void VioGpuActivationStartStage(VioGpuActivationTrace *trace,
     }
 }
 
+/* Keep the complete census in memory. Request a registry snapshot for retained
+ * history, failures and the first overflow only; successful continuity polls
+ * must not synchronously persist an already full history on the render thread.
+ * Phase/start transitions separately persist the current complete snapshot. */
 inline bool VioGpuActivationAppend(VioGpuActivationTrace *trace, VioGpuActivationQuery entry)
 {
     if (trace->Version != 2)
@@ -91,14 +95,17 @@ inline bool VioGpuActivationAppend(VioGpuActivationTrace *trace, VioGpuActivatio
     }
     if (trace->TotalQueries == 0xffffffffU)
     {
+        const bool changed = trace->CounterOverflow == 0;
         trace->CounterOverflow = 1;
-        return true;
+        return changed;
     }
+    bool persist = false;
     entry.Sequence = ++trace->TotalQueries;
     entry.Phase = trace->Phase;
     if (trace->Count < 64)
     {
         trace->Entries[trace->Count++] = entry;
+        persist = true;
     }
     if ((entry.Status & 0x80000000U) != 0)
     {
@@ -107,6 +114,7 @@ inline bool VioGpuActivationAppend(VioGpuActivationTrace *trace, VioGpuActivatio
             trace->FirstFailure = entry;
         }
         trace->LastFailure = entry;
+        persist = true;
     }
-    return true;
+    return persist;
 }

@@ -29,7 +29,9 @@
 
 #pragma once
 #include "viogpu.h"
+#include "native_timing.h"
 #include "viogpu_scanout_geometry_wire.h"
+#include "viogpu_native_blt_validate.h"
 #include "../shared/viogpu_display_color.h"
 #include "viogpu_pci.h"
 
@@ -54,6 +56,7 @@ typedef struct virtio_gpu_config
 // #pragma pack(1)
 typedef struct virtio_gpu_vbuffer
 {
+    VioGpuNativeTimingId timing; /* reset by existing whole-vbuffer memset */
     char *buf;
     int size;
 
@@ -169,6 +172,39 @@ typedef struct viogpu_synchronous_admission_diagnostic
     ULONG TimeLow;
     ULONG TimeHigh;
 } VIOGPU_SYNCHRONOUS_ADMISSION_DIAGNOSTIC;
+
+enum VIOGPU_QUEUE_FAILURE_STAGE : ULONG
+{
+    VioGpuQueueFailureCapacity = 1,
+    VioGpuQueueFailurePool,
+    VioGpuQueueFailureIrql,
+    VioGpuQueueFailureSgAllocation,
+    VioGpuQueueFailureSgBuild,
+    VioGpuQueueFailureAdd,
+};
+
+/* First rejected synchronous enqueue, before any reset/poison reaction.
+ * QueueFlags is valid only at Add: bit0 queue present, bit1 used buffer ready.
+ * Flags validates the decoded command exactly as in the timeout record. */
+typedef struct viogpu_queue_failure_diagnostic
+{
+    ULONG Stage;
+    ULONG Result;
+    ULONG QueueFlags;
+    ULONG DescriptorCapacity;
+    ULONG OutCount;
+    ULONG InCount;
+    ULONG CommandBytes;
+    ULONG DataBytes;
+    ULONG ResponseBytes;
+    ULONG Flags;
+    ULONG Type;
+    ULONG ContextId;
+    ULONG ResourceId;
+    ULONG EpochGeneration;
+    ULONG TimeLow;
+    ULONG TimeHigh;
+} VIOGPU_QUEUE_FAILURE_DIAGNOSTIC;
 
 /* A synchronous control request waits in five second slices. A GPU fault or
  * hang on the host (KGSL snapshot and GMU restart) stalls the control queue
@@ -488,9 +524,19 @@ class VioGpuQueue
             virtqueue_kick_always(m_pVirtQueue);
         }
     }
-    bool EnableInterrupt(void)
+    // The queue lock raises IRQL even when a pageable startup/control caller
+    // re-arms callbacks. Keep this critical section resident and out of line.
+    __declspec(code_seg(".text")) __declspec(noinline) bool EnableInterrupt(void)
     {
-        return m_pVirtQueue ? virtqueue_enable_cb(m_pVirtQueue) : false;
+        KIRQL savedIrql;
+        Lock(&savedIrql);
+        const bool idle = m_pVirtQueue ? virtqueue_enable_cb(m_pVirtQueue) : false;
+        Unlock(savedIrql);
+        return idle;
+    }
+    BOOLEAN IsInitialized(void) const
+    {
+        return m_pVirtQueue != NULL;
     }
     VOID DisableInterrupt(void)
     {
@@ -519,6 +565,19 @@ class VioGpuQueue
 
   protected:
     VioGpuBuf *m_pBuf;
+    /* Caller holds this queue lock across snapshot and successful AddBuf. */
+    __declspec(code_seg(".text")) void SnapshotTimingHead(VioGpuNativeTimingId *id) const
+    {
+        id->Adapter = reinterpret_cast<ULONG_PTR>(m_pVIODevice);
+        id->Queue = m_Index;
+        if (m_pVirtQueue != NULL && m_pVirtQueue->peek_next_head != NULL)
+            m_pVirtQueue->peek_next_head(m_pVirtQueue, &id->Descriptor, &id->Wrap, &id->DescriptorId);
+    }
+    /* Caller holds this queue's spin lock; diagnostic only, never dequeues. */
+    ULONG ReadQueueDiagnosticFlags(void) const
+    {
+        return m_pVirtQueue != NULL ? (virtqueue_has_buf(m_pVirtQueue) ? 3U : 1U) : 0U;
+    }
 };
 
 class CtrlQueue : public VioGpuQueue
@@ -542,6 +601,9 @@ class CtrlQueue : public VioGpuQueue
         RtlZeroMemory(&m_FirstSynchronousTimeout, sizeof(m_FirstSynchronousTimeout));
         m_SynchronousAdmissionPublication = 0;
         RtlZeroMemory(&m_FirstSynchronousAdmission, sizeof(m_FirstSynchronousAdmission));
+        m_QueueFailurePublication = 0;
+        RtlZeroMemory(&m_FirstQueueFailure, sizeof(m_FirstQueueFailure));
+        KeInitializeEvent(&m_SynchronousQueueSpace, NotificationEvent, FALSE);
         KeInitializeSpinLock(&m_NativeSubmitLock);
         InitializeListHead(&m_NativeSubmitBacklog);
         m_NativeSubmitBacklogPoisoned = 0;
@@ -627,6 +689,12 @@ class CtrlQueue : public VioGpuQueue
                                                   BOOLEAN negotiated);
     VIOGPU_HOST_CONTEXT_RESULT PageNativeAhbSynchronous(UINT resourceId, UINT operation,
                                                        ULONGLONG offset, UINT length, UINT pattern, PVOID data);
+    VIOGPU_HOST_CONTEXT_RESULT QueryNativeBltSynchronous(UINT resourceId, ULONGLONG cookie,
+                                                        BOOLEAN negotiated, VIOGPU_NATIVE_BLT_IDENTITY *identity);
+    VIOGPU_HOST_CONTEXT_RESULT CopyNativeBltSynchronous(const VIOGPU_NATIVE_BLT_COMMAND *request,
+                                                       const VIOGPU_NATIVE_BLT_REGION *regions,
+                                                       BOOLEAN negotiated, VIOGPU_NATIVE_BLT_RESPONSE *completed,
+                                                       UINT *rejectionType);
     /* Standard-resource MAP_BLOB/UNMAP_BLOB used by the opt-in Native AHB
      * path.  These deliberately use the adapter synchronous channel; native
      * context resources use the separate MapNativeControlBlob APIs below. */
@@ -674,6 +742,7 @@ class CtrlQueue : public VioGpuQueue
     ULONG SynchronousEpochGenerationValue(void);
     BOOLEAN GetFirstSynchronousTimeout(_Out_ VIOGPU_SYNCHRONOUS_TIMEOUT_DIAGNOSTIC *diagnostic);
     BOOLEAN GetFirstSynchronousAdmission(_Out_ VIOGPU_SYNCHRONOUS_ADMISSION_DIAGNOSTIC *diagnostic);
+    BOOLEAN GetFirstQueueFailure(_Out_ VIOGPU_QUEUE_FAILURE_DIAGNOSTIC *diagnostic);
     /* Most completion-wait slices any synchronous request has needed. More than
      * one means the host stalled past a single slice and was waited out. */
     ULONG SynchronousLongestWaitSlices(void);
@@ -770,6 +839,7 @@ class CtrlQueue : public VioGpuQueue
                                                          _Out_ PBOOLEAN submitted);
     void RecordFirstSynchronousTimeout(PGPU_VBUFFER buf, NTSTATUS status, LONG64 epochState, ULONG_PTR caller);
     void RecordFirstSynchronousAdmission(ULONG reason, NTSTATUS status, ULONG_PTR caller);
+    int QueueSynchronousBuffer(PGPU_VBUFFER buf, volatile LONG64 *epoch, LONG64 expected);
     __declspec(noinline) VIOGPU_HOST_CONTEXT_RESULT SubmitSynchronousNoDataLocked(PGPU_VBUFFER buf);
     BOOLEAN BeginNativeSynchronousRequest(void);
     void EndNativeSynchronousRequest(void);
@@ -803,10 +873,18 @@ class CtrlQueue : public VioGpuQueue
     VIOGPU_SYNCHRONOUS_TIMEOUT_DIAGNOSTIC m_FirstSynchronousTimeout;
     volatile LONG m_SynchronousAdmissionPublication;
     VIOGPU_SYNCHRONOUS_ADMISSION_DIAGNOSTIC m_FirstSynchronousAdmission;
+    void RecordFirstQueueFailure(const GPU_VBUFFER *buf, ULONG stage, int result, ULONG queueFlags,
+                                 UINT capacity, UINT outCount, UINT inCount);
+    volatile LONG m_QueueFailurePublication;
+    VIOGPU_QUEUE_FAILURE_DIAGNOSTIC m_FirstQueueFailure;
+    KEVENT m_SynchronousQueueSpace;
     volatile LONG m_FenceIdr;
     KSPIN_LOCK m_NativeSubmitLock;
     LIST_ENTRY m_NativeSubmitBacklog;
     volatile LONG m_NativeSubmitBacklogPoisoned;
+    /* Outer renderer fence and copied inner GEM timestamp share publication
+     * order. The host's +1 bias and KGSL half-range ordering cap admission at
+     * 0x7ffffffe; reset/cancel never recycle it. New CtrlQueue lifetime only. */
     ULONGLONG m_NativeSubmitSequence;
     VIOGPU_HOST_CONTEXT_RESPONSE_DIAGNOSTIC m_LastNativeContextResponseDiagnostic;
     VIOGPU_NATIVE_MAP_RESPONSE_DIAGNOSTIC m_LastNativeMapResponseDiagnostic;

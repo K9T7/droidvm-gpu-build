@@ -302,6 +302,8 @@ struct VIOGPU_WDDM_DEVICE
     VioGpuDod *Adapter;
     HANDLE RuntimeDevice;
     volatile LONG ReferenceState;
+    KSPIN_LOCK DomainLock;
+    LIST_ENTRY NativeDomains;
 };
 
 enum VIOGPU_WDDM_CONTEXT_TYPE : LONG
@@ -338,6 +340,9 @@ struct VIOGPU_WDDM_CONTEXT
     VIOGPU_WDDM_CONTEXT_FENCE_ENTRY UmdFences[VioGpuWddmContextFenceTrackerCapacity];
     volatile LONG SubmittedUmdFence;
     volatile LONG CompletedUmdFence;
+    /* Sticky after unconfirmed host use. Clearing a software fence tracker
+     * cannot establish GPU retirement for a shared-domain child. */
+    volatile LONG UnconfirmedHostUse;
     VIOGPU_WDDM_DEVICE *Device;
     HANDLE RuntimeContext;
     VIOGPU_WDDM_CONTEXT_TYPE Type;
@@ -345,6 +350,20 @@ struct VIOGPU_WDDM_CONTEXT
     VioGpuDod *DeferredAdapter;
     UINT NodeOrdinal;
     UINT EngineAffinity;
+    /* DomainLink/Children/Closing/identity are protected by Device->DomainLock.
+     * A child owns one reference until all of its scheduler work has drained.
+     * The owner's inline registration preserves allocation-deferred teardown. */
+    LIST_ENTRY DomainLink;
+    VIOGPU_WDDM_CONTEXT *DomainOwner;
+    ULONG DomainChildren;
+    BOOLEAN DomainClosing;
+    BOOLEAN DomainPublished;
+    /* Monotonic, mutually exclusive domain uses, under Device->DomainLock.
+     * Native sharing retains its existing single-context ordering contract. */
+    BOOLEAN DomainExternalUse;
+    BOOLEAN DomainEverShared;
+    UINT DomainContextId;
+    ULONGLONG DomainResetGeneration;
     VIOGPU_NATIVE_CONTEXT_REGISTRATION NativeContext;
 };
 
@@ -550,12 +569,24 @@ struct VIOGPU_WDDM_SUBMISSION
 
 struct VIOGPU_WDDM_SUBMISSION_IMPORT
 {
+    VIOGPU_WDDM_SUBMISSION *Submission;
     VIOGPU_WDDM_IMPORTED_REFERENCE Reference;
     PVOID Share;
     PVOID Import;
     VIOGPU_WDDM_ALLOCATION *OwnerAllocation;
+    /* Immutable publish boundary captured while this import is pinned. A
+     * later publish must not make an existing submission wait for future work. */
+    LONG64 RequiredOwnerWrites;
     /* Counted in the share's PendingSurfaceWriters from Render until retire. */
     BOOLEAN PendingWriterCounted;
+    /* Submitted write obligation; access lock serializes claim with display. */
+    BOOLEAN SubmittedWriterCounted;
+    BOOLEAN PendingUserCounted;
+    /* Embedded nonpaged ownership links. They are linked only while the
+     * corresponding counted flag is true and while the parent submission is
+     * pinned. */
+    LIST_ENTRY PendingUserOwnerLink;
+    LIST_ENTRY PendingWriterOwnerLink;
 };
 
 VOID VioGpuWddmWakeNativeImportWaiters(VioGpuDod *adapter);

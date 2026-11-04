@@ -2,6 +2,7 @@
 #include "../shared/viogpu_adapter_identity.h"
 #include "../common/viogpu_native_surface_policy.h"
 #include "../common/viogpu_native_ahb_access.h"
+#include "../common/viogpu_native_blt_validate.h"
 
 #include "../common/baseobj.h"
 #include "../viogpudo/viogpudo.h"
@@ -17,6 +18,10 @@ static_assert(DXGK_PRESENT_SOURCE_INDEX == 1 && DXGK_PRESENT_DESTINATION_INDEX =
 
 namespace
 {
+__declspec(code_seg(".text"))
+static NTSTATUS ExecuteNativeBltPresent(VIOGPU_WDDM_PRESENT_TRANSACTION *transaction,
+    VIOGPU_WDDM_PRESENT_EXECUTION_STAGE *failureStage, DWORD *failureDetail,
+    VIOGPU_NATIVE_PRESENT_EXECUTION_DIAGNOSTIC *executionDiagnostic);
 VOID ReleaseHostSurfaceAllocation(_Inout_ VIOGPU_WDDM_ALLOCATION *allocation);
 VOID PublishHostSurfaceAllocation(_In_ VIOGPU_WDDM_ALLOCATION *allocation);
 NTSTATUS UnmapHostSurfaceAllocation(_Inout_ VIOGPU_WDDM_ALLOCATION *allocation);
@@ -32,9 +37,13 @@ __declspec(code_seg(".text")) VOID RetireNativeSubmitImports(VIOGPU_WDDM_SUBMISS
 VOID QueueAdmittedNativeSubmission(VIOGPU_WDDM_SUBMISSION *submission);
 BOOLEAN RepackNativeSubmitImports(VIOGPU_WDDM_SUBMISSION *submission);
 __declspec(code_seg(".text"))
-NTSTATUS PresentHostSurface(VioGpuDod *adapter, VIOGPU_WDDM_ALLOCATION *allocation);
+NTSTATUS PresentHostSurface(VioGpuDod *adapter, VIOGPU_WDDM_ALLOCATION *allocation,
+                            VIOGPU_MMIO_FLIP_DIAGNOSTIC *diagnostic = NULL,
+                            VIOGPU_MMIO_FLIP_DIAGNOSTIC *failureDiagnostic = NULL);
 NTSTATUS PresentResidentHostSurface(VioGpuDod *adapter, VIOGPU_WDDM_ALLOCATION *allocation,
-                                    ULONGLONG expectedPlacement, BOOLEAN modeChange);
+                                    ULONGLONG expectedPlacement, BOOLEAN modeChange,
+                                    VIOGPU_MMIO_FLIP_DIAGNOSTIC *diagnostic = NULL,
+                                    VIOGPU_MMIO_FLIP_DIAGNOSTIC *failureDiagnostic = NULL);
 __declspec(code_seg(".text"))
 NTSTATUS ExecuteHostSurfacePaging(VIOGPU_WDDM_PAGING_TRANSACTION *transaction, VIOGPU_NATIVE_PASSIVE_WORK *work);
 const ULONG VIOGPU_WDDM_RESOURCE_SIGNATURE = 'rWGV';
@@ -54,7 +63,11 @@ const UINT VIOGPU_WDDM_SEGMENT_ID = 1;
 const UINT VIOGPU_WDDM_HOST_SURFACE_SEGMENT_ID = 2;
 /* A policy budget also enforced by the host across live and deferred AHBs;
  * this is not a statement about physically dedicated VRAM. */
-const ULONGLONG VIOGPU_WDDM_HOST_SURFACE_BUDGET = 256ULL * 1024 * 1024;
+/* DWM plus a 3040x1904 DXVK shared swap chain exceeded the former 256 MiB
+ * pool before the next 25 MiB padded image. Keep this paired with crosvm's
+ * VIRTIO_GPU_NATIVE_AHB_BUDGET. This is admission/segment accounting, not a
+ * reservation or a change to the per-image and resource-count limits. */
+const ULONGLONG VIOGPU_WDDM_HOST_SURFACE_BUDGET = 512ULL * 1024 * 1024;
 const UINT VIOGPU_WDDM_DMA_BUFFER_SIZE = 64 * 1024;
 const UINT VIOGPU_WDDM_ALLOCATION_LIST_SIZE = VioGpuWddmSubmissionAllocationLimit;
 const ULONGLONG VIOGPU_WDDM_APERTURE_SIZE = static_cast<ULONGLONG>(MAXULONG) + 1;
@@ -65,6 +78,8 @@ const LONG VIOGPU_WDDM_DEVICE_REFERENCE_MASK = 0x7FFFFFFF;
 const ULONGLONG VIOGPU_WDDM_CONTEXT_DESTROY_STALL_TIMEOUT_100NS = 10ULL * 1000 * 1000;
 const ULONG VIOGPU_WDDM_DEFERRED_CONTEXT_DESTROY_MAX_ATTEMPTS = 64;
 const LONGLONG VIOGPU_WDDM_DEFERRED_CONTEXT_DESTROY_RETRY_DELAY_100NS = 10LL * 1000 * 10;
+
+#include "wddm_runtime_domain.inc"
 
 enum VIOGPU_WDDM_APERTURE_PAGE_STATE : UCHAR
 {
@@ -648,6 +663,14 @@ BOOLEAN IsScanoutPrimaryAllocation(const VIOGPU_WDDM_ALLOCATION *allocation)
     return IsStandardPrimaryAllocation(allocation) || (allocation != NULL && allocation->HostSurface);
 }
 
+/* Backing classification above also covers nonprimary HostSurface residency
+ * and teardown. Only an allocation explicitly created as PRIMARY may bind. */
+BOOLEAN IsQualifiedScanoutPrimaryAllocation(const VIOGPU_WDDM_ALLOCATION *allocation)
+{
+    return IsScanoutPrimaryAllocation(allocation) &&
+           (allocation->Flags & VIOGPU_WDDM_ALLOCATION_PRIMARY) != 0;
+}
+
 /* Native AHB backs ordinary primaries and native HostSurface scanout targets.
  * Keep this distinct from the WDDM native-context resource-id ABI. */
 BOOLEAN IsNativeAhbPrimaryAllocation(const VIOGPU_WDDM_ALLOCATION *allocation)
@@ -799,7 +822,7 @@ BOOLEAN HasLiveNativePresentIdentity(_In_ const VIOGPU_WDDM_ALLOCATION *allocati
     return allocation != NULL && context != NULL && adapter != NULL &&
            allocation->Signature == VIOGPU_WDDM_ALLOCATION_SIGNATURE && allocation->Adapter == adapter &&
            context->Type == VioGpuWddmContextNative && IsNativeAllocation(allocation) &&
-           allocation->NativeContext == &context->NativeContext &&
+           allocation->NativeContext == NativeRegistration(context) &&
            allocation->HostState == VioGpuWddmAllocationHostLive &&
            allocation->ResourceId >= VIOGPU_NATIVE_RESOURCE_ID_START && allocation->BlobId == allocation->ResourceId &&
            allocation->ContextId != 0 && allocation->ContextGeneration > 0 && allocation->ContextResetGeneration != 0 &&
@@ -2079,6 +2102,12 @@ BOOLEAN QuarantineSubmission(VIOGPU_WDDM_SUBMISSION *submission,
     }
     if (linked && terminalOwned)
     {
+        if (context->DomainOwner != NULL && submission->ImportsHostIssued && !submission->ImportsGpuRetired)
+        {
+            /* Record uncertainty before draining the last software reference.
+             * InvalidateContextUmdFenceTracker must not erase this evidence. */
+            InterlockedExchange(&context->UnconfirmedHostUse, 1);
+        }
         RemoveEntryList(&submission->ContextEntry.Link);
         InitializeListHead(&submission->ContextEntry.Link);
         InterlockedExchange(&submission->State, VioGpuWddmSubmissionQuarantined);
@@ -2361,7 +2390,7 @@ NTSTATUS ValidateNativeRenderBindings(VIOGPU_WDDM_SUBMISSION *submission)
         }
         BOOLEAN valid = allocation->Signature == VIOGPU_WDDM_ALLOCATION_SIGNATURE &&
                         allocation->Adapter == submission->Adapter && IsNativeAllocation(allocation) &&
-                        !allocation->Destroying && allocation->NativeContext == &submission->Context->NativeContext &&
+                        !allocation->Destroying && allocation->NativeContext == NativeRegistration(submission->Context) &&
                         allocation->ContextId == submission->ContextId &&
                         allocation->ContextGeneration == submission->Generation &&
                         allocation->ContextResetGeneration == submission->ResetGeneration &&
@@ -3407,6 +3436,51 @@ BOOLEAN ValidateRenderSubmitDmaRange(_In_ const VIOGPU_WDDM_SUBMISSION *submissi
            submission->DmaBufferSize == dmaBufferSize - submissionStart;
 }
 
+VOID RecordRenderSubmitContractFailure(_In_ VioGpuDod *adapter,
+                                       _In_ const DXGKARG_SUBMITCOMMAND *submitCommand,
+                                       _In_ VIOGPU_WDDM_SUBMISSION *submission,
+                                       LONG state,
+                                       BOOLEAN patched,
+                                       BOOLEAN promoteRenderPrepatch,
+                                       UINT privateLength,
+                                       UINT dmaLength)
+{
+    /* Failure-only evidence, after ResolveSubmissionPrivateData retained the
+     * owner. Keep the original admission predicate unchanged. State and patch
+     * decisions are the values used by that predicate; cancellation is sampled
+     * again here and may race with teardown. No pointer values are published. */
+    DWORD failed = 0;
+    failed |= submitCommand->hContext == NULL ? 1U : 0;
+    failed |= submitCommand->Flags.Value != 0 ? 2U : 0;
+    failed |= privateLength != sizeof(VIOGPU_WDDM_KMD_DMA_PRIVATE) ? 4U : 0;
+    failed |= !ValidateRenderSubmitDmaRange(submission,
+                                          submitCommand->DmaBufferSize,
+                                          submitCommand->DmaBufferSubmissionStartOffset,
+                                          submitCommand->DmaBufferSubmissionEndOffset) ? 8U : 0;
+    failed |= privateLength != submission->DmaPrivateDataSize ? 16U : 0;
+    failed |= dmaLength != submission->CommandLength ? 32U : 0;
+    failed |= submission->Context == NULL ? 64U : 0;
+    failed |= submission->Context == NULL || submission->Context->NodeOrdinal != submitCommand->NodeOrdinal ? 128U : 0;
+    failed |= submission->Context == NULL || submission->Context->EngineAffinity != 1 ? 256U : 0;
+    failed |= !(patched || promoteRenderPrepatch) ? 512U : 0;
+    LONG cancelRequested = InterlockedCompareExchange(&submission->CancelRequested, 0, 0);
+    failed |= cancelRequested != 0 ? 1024U : 0;
+    const DWORD values[] = {
+        failed, static_cast<DWORD>(state), submitCommand->Flags.Value,
+        submitCommand->SubmissionFenceId, static_cast<DWORD>(submission->FenceId),
+        submitCommand->DmaBufferSize, submitCommand->DmaBufferSubmissionStartOffset,
+        submitCommand->DmaBufferSubmissionEndOffset, submission->DmaBufferSize, submission->CommandLength,
+        submitCommand->DmaBufferPrivateDataSize, submitCommand->DmaBufferPrivateDataSubmissionStartOffset,
+        submitCommand->DmaBufferPrivateDataSubmissionEndOffset, submission->DmaPrivateDataSize,
+        submission->PatchApplied, submission->FullyPrepatched, static_cast<DWORD>(cancelRequested),
+        submission->ContextId, submission->Context != NULL ? submission->Context->NodeOrdinal : MAXUINT,
+        submission->Context != NULL ? submission->Context->EngineAffinity : MAXUINT,
+        submitCommand->NodeOrdinal, submitCommand->EngineOrdinal,
+        submission->UmdFenceId, static_cast<DWORD>(submission->FenceId >> 32),
+        submission->Context != NULL, submitCommand->hContext != NULL};
+    adapter->RecordNativeRenderSubmitContract(values, ARRAYSIZE(values));
+}
+
 BOOLEAN ValidateAllocationBlitSchedulerFlags(UINT flags, BOOLEAN copyOnly)
 {
     /* DXGK_PATCHFLAGS and DXGK_SUBMITCOMMANDFLAGS share Present (2) and
@@ -3663,24 +3737,7 @@ NTSTATUS ExecutePresentTransaction(VIOGPU_WDDM_PRESENT_TRANSACTION *transaction,
     VIOGPU_WDDM_ALLOCATION *destination = transaction->Destination;
     if (source->HostSurface || destination->HostSurface)
     {
-        /* A full-frame host surface can be published directly. Partial blits
-         * and allocation-copy commands still require actual copy semantics. */
-        *failureStage = VioGpuWddmPresentExecuteHostSurfaceProtocol;
-        NTSTATUS nativeStatus = STATUS_INVALID_PARAMETER;
-        if (source->HostSurface && !transaction->CopyOnly && transaction->RectCount == 1 &&
-            transaction->SourceRect.left == 0 && transaction->SourceRect.top == 0 &&
-            transaction->SourceRect.right == static_cast<LONG>(source->Width) &&
-            transaction->SourceRect.bottom == static_cast<LONG>(source->Height) &&
-            transaction->DestinationRect.left == 0 && transaction->DestinationRect.top == 0 &&
-            transaction->DestinationRect.right == static_cast<LONG>(source->Width) &&
-            transaction->DestinationRect.bottom == static_cast<LONG>(source->Height))
-        {
-            nativeStatus = PresentResidentHostSurface(transaction->Adapter, source,
-                                                       transaction->SourcePlacementOffset, FALSE);
-        }
-        InitializePresentExecutionDiagnostic(transaction, *failureStage, nativeStatus,
-                                             *failureDetail, executionDiagnostic);
-        return nativeStatus;
+        return ExecuteNativeBltPresent(transaction, failureStage, failureDetail, executionDiagnostic);
     }
     if (!transaction->Adapter->NativeScanoutBindingCurrent(NULL))
     {
@@ -4312,6 +4369,7 @@ NTSTATUS QueryUmdPrivateInfo(VioGpuDod *adapter, const DXGKARG_QUERYADAPTERINFO 
     }
 
     const BOOLEAN includeIdentity = queryAdapterInfo->OutputDataSize >= sizeof(VIOGPU_WDDM_ADAPTER_INFO_WITH_IDENTITY);
+    const BOOLEAN includeQueueDomains = queryAdapterInfo->OutputDataSize >= sizeof(VIOGPU_WDDM_ADAPTER_INFO_WITH_QUEUE_DOMAINS);
     LUID adapterLuid = {};
     GPU_CAPSET_DRM capset = {};
     ULONGLONG resetGeneration = 0;
@@ -4344,12 +4402,18 @@ NTSTATUS QueryUmdPrivateInfo(VioGpuDod *adapter, const DXGKARG_QUERYADAPTERINFO 
     /* Build the reply locally at full extent, then copy only what the caller's
      * buffer can hold: writing through a VIOGPU_WDDM_ADAPTER_INFO* aimed at a
      * shorter buffer would overrun it. */
-    VIOGPU_WDDM_ADAPTER_INFO_WITH_IDENTITY local = {};
+    VIOGPU_WDDM_ADAPTER_INFO_WITH_QUEUE_DOMAINS local = {};
     static_assert(sizeof(local.AdapterInfo) == 128, "Preserve adapter-info v0 prefix");
     static_assert(sizeof(local.Identity) == 32, "Adapter identity trailer width");
     static_assert(FIELD_OFFSET(VIOGPU_WDDM_ADAPTER_INFO_WITH_IDENTITY, Identity) == 128,
                   "Adapter identity trailer offset");
-    static_assert(sizeof(local) == 160, "Full adapter identity reply width");
+    static_assert(sizeof(VIOGPU_WDDM_ADAPTER_INFO_WITH_IDENTITY) == 160, "Preserve full adapter identity reply width");
+    static_assert(FIELD_OFFSET(VIOGPU_WDDM_ADAPTER_INFO_WITH_QUEUE_DOMAINS, Identity) == 128,
+                  "Preserve identity offset in extended reply");
+    static_assert(FIELD_OFFSET(VIOGPU_WDDM_ADAPTER_INFO_WITH_QUEUE_DOMAINS, QueueDomains) == 160,
+                  "Queue-domain capability trailer offset");
+    static_assert(sizeof(local.QueueDomains) == 32 && sizeof(local) == 192,
+                  "Queue-domain capability reply width");
     VIOGPU_WDDM_ADAPTER_INFO *adapterInfo = &local.AdapterInfo;
     InitializeAbiHeader(&adapterInfo->Header, sizeof(*adapterInfo));
     adapterInfo->Capabilities = VIOGPU_WDDM_CAPABILITIES_NONE;
@@ -4360,7 +4424,7 @@ NTSTATUS QueryUmdPrivateInfo(VioGpuDod *adapter, const DXGKARG_QUERYADAPTERINFO 
     adapterInfo->GpuId = capset.msm.gpu_id;
     adapterInfo->ChipId = capset.msm.chip_id;
     adapterInfo->GmemSize = capset.msm.gmem_size;
-    // Each WDDM context owns one host submitqueue, created at priority zero.
+    // Each allocation domain owns one host submitqueue at priority zero.
     adapterInfo->PriorityCount = 1;
     adapterInfo->GmemBase = capset.msm.gmem_base;
     adapterInfo->HighestBankBit = capset.msm.highest_bank_bit;
@@ -4381,7 +4445,18 @@ NTSTATUS QueryUmdPrivateInfo(VioGpuDod *adapter, const DXGKARG_QUERYADAPTERINFO 
         local.Identity.AdapterLuidHighPart = static_cast<UINT>(adapterLuid.HighPart);
         local.Identity.NodeMask = 1; // The current adapter exposes one physical node.
     }
-    const size_t replySize = includeIdentity ? sizeof(local) : sizeof(local.AdapterInfo);
+    if (includeQueueDomains)
+    {
+        local.QueueDomains.Magic = VIOGPU_WDDM_QUEUE_DOMAIN_MAGIC;
+        local.QueueDomains.Version = VIOGPU_WDDM_QUEUE_DOMAIN_VERSION;
+        local.QueueDomains.Size = sizeof(local.QueueDomains);
+        local.QueueDomains.Flags = VIOGPU_WDDM_QUEUE_DOMAIN_OWNED_ALLOCATIONS;
+        local.QueueDomains.OwnerCreateSize = sizeof(VIOGPU_WDDM_CONTEXT_CREATE);
+        local.QueueDomains.SharedCreateSize = sizeof(VIOGPU_WDDM_CONTEXT_CREATE_SHARED);
+        local.QueueDomains.ContextInfoSize = sizeof(VIOGPU_WDDM_CONTEXT_INFO);
+    }
+    const size_t replySize = includeQueueDomains ? sizeof(local) :
+                            includeIdentity ? sizeof(VIOGPU_WDDM_ADAPTER_INFO_WITH_IDENTITY) : sizeof(local.AdapterInfo);
     size_t copyLength = queryAdapterInfo->OutputDataSize < replySize ? queryAdapterInfo->OutputDataSize : replySize;
     RtlCopyMemory(queryAdapterInfo->pOutputData, &local, copyLength);
     return STATUS_SUCCESS;
@@ -4441,7 +4516,7 @@ NTSTATUS QueryContextInfo(VioGpuDod *adapter, const DXGKARG_ESCAPE *escape)
     {
         status = STATUS_DEVICE_NOT_READY;
     }
-    else if (!VioGpuAdapter::AcquireNativeContextSnapshot(&context->NativeContext, &snapshot))
+    else if (!VioGpuAdapter::AcquireNativeContextSnapshot(NativeRegistration(context), &snapshot))
     {
         status = STATUS_DEVICE_NOT_READY;
     }
@@ -4499,6 +4574,10 @@ NTSTATUS QueryContextInfo(VioGpuDod *adapter, const DXGKARG_ESCAPE *escape)
 struct VIOGPU_WDDM_NATIVE_SHARE_ENTRY
 {
     LIST_ENTRY Link;
+    /* Both heads are protected by g_VioGpuNativeAccessLock. The writer-only
+     * head makes the bounded owner snapshot independent of reader ordering. */
+    LIST_ENTRY PendingUserOwners;
+    LIST_ENTRY PendingWriterOwners;
     VioGpuDod *Adapter;
     ULONGLONG Key;
     UINT ResourceId;
@@ -4524,17 +4603,28 @@ struct VIOGPU_WDDM_NATIVE_SHARE_ENTRY
     VIOGPU_NATIVE_AHB_ACCESS Access;
     BOOLEAN RefreshRequested;
     BOOLEAN RefreshPending;
-    /* HostSurface writes rendered but not yet retired, counted from
-     * DxgkDdiRender. Render runs on the presenting thread before its flip, so
-     * a flip that waits for zero covers writes VidSch has not dispatched yet;
-     * ProducersIdle only sees admitted ones. Under g_VioGpuNativeAccessLock. */
+    /* Render-prepared imports retain lifetime/owner evidence until retire;
+     * preparation alone does not make a write runnable by the scheduler. */
     LONG PendingSurfaceWriters;
+    /* Writes accepted by SubmitCommand and not yet retired. Claim publication
+     * and display reservation use g_VioGpuNativeAccessLock, so a prepared
+     * future writer cannot make a current flip wait for scheduler submission. */
+    LONG SubmittedSurfaceWriters;
+    /* Reads and writes awaiting GPU retirement. SubmissionReferences remains
+     * a lifetime pin after the completed fence has already been published. */
+    LONG PendingSurfaceUsers;
     /* Owner writes to OwnerAllocation that the last VIOGPU_WDDM_NATIVE_PUBLISH
      * handed to importers; an importer is admitted once they have retired.
      * Under g_VioGpuNativeAccessLock. Zeroed when the share is rebound. */
     LONG64 PublishedOwnerWrites;
     KEVENT ProducersIdle;
     KEVENT AccessChanged;
+    /* AccessChanged is a shared notification event: a paging waiter may clear
+     * it after a producer signals but before the flip begins waiting. Publish
+     * a sequence under the access lock so that clear cannot erase the change.
+     * Polling readers use an interlocked load outside the lock and recheck the
+     * actual access predicate only after acquiring the lock again. */
+    volatile LONG64 AccessChangeSequence;
     BOOLEAN SurfaceResident;
     UINT PagingDirection;
     SIZE_T PagingNextOffset;
@@ -4568,6 +4658,16 @@ struct VIOGPU_NATIVE_POISON_RECORD
     VIOGPU_NATIVE_POISON_SAMPLE Last;
 };
 VIOGPU_NATIVE_POISON_RECORD g_VioGpuNativePoisonRecord;
+
+/* Caller holds g_VioGpuNativeAccessLock. The interlocked increment publishes
+ * the predicate change before waking any waiter. All AccessChanged signals
+ * pass through here, including callers from native_blt_present.inl. */
+__declspec(code_seg(".text"))
+static VOID SignalNativeAccessChangedLocked(VIOGPU_WDDM_NATIVE_SHARE_ENTRY *share)
+{
+    InterlockedIncrement64(&share->AccessChangeSequence);
+    KeSetEvent(&share->AccessChanged, IO_NO_INCREMENT, FALSE);
+}
 
 struct VIOGPU_WDDM_NATIVE_IMPORT_ENTRY
 {
@@ -4886,8 +4986,19 @@ static VOID NativeAhbReleaseObserved(PVOID opaque, VIOGPU_HOST_CONTEXT_RESULT re
     }
     share->Access.WaitPending = false;
     if (share->RefreshRequested) share->Adapter->RequestNativeAhbRefreshWork();
-    KeSetEvent(&share->AccessChanged, IO_NO_INCREMENT, FALSE);
+    SignalNativeAccessChangedLocked(share);
     WakeNativeImportWaitersLocked(share->Adapter);
+    if (VioGpuNativeTimingEnabled())
+    {
+        VioGpuNativeTimingId id = {};
+        id.Adapter = reinterpret_cast<ULONG_PTR>(share->Adapter);
+        id.Resource = resourceId;
+        id.Generation = share->SurfaceResetGeneration;
+        id.HostOperation = sequence;
+        id.Status = static_cast<UINT>(result);
+        id.Flags = share->Access.Poisoned ? 1U : 0U;
+        VioGpuNativeTimingEmit(VioGpuTimingReleaseConsumed, id);
+    }
     KeReleaseSpinLock(&g_VioGpuNativeAccessLock, irql);
     InterlockedDecrement(&share->AsyncReferences);
 }
@@ -5018,17 +5129,29 @@ NTSTATUS PinNativeSubmitImports(VIOGPU_WDDM_SUBMISSION *submission, const VIOGPU
             InterlockedIncrement(&entry->SubmissionReferences);
         InterlockedIncrement(&share->SubmissionReferences);
         slot.Reference = ref;
+        slot.Submission = submission;
         slot.Share = share;
         slot.Import = entry;
         slot.OwnerAllocation = pinnedAllocation;
-        if (share->HostSurface && (ref.Access & VIOGPU_WDDM_REFERENCE_WRITE) != 0)
+        InitializeListHead(&slot.PendingUserOwnerLink);
+        InitializeListHead(&slot.PendingWriterOwnerLink);
+        slot.RequiredOwnerWrites = share->HostSurface ? 0 : share->PublishedOwnerWrites;
+        if (share->HostSurface)
         {
             KIRQL accessIrql;
             KeAcquireSpinLock(&g_VioGpuNativeAccessLock, &accessIrql);
-            ++share->PendingSurfaceWriters;
+            ++share->PendingSurfaceUsers;
+            slot.PendingUserCounted = TRUE;
+            InsertTailList(&share->PendingUserOwners, &slot.PendingUserOwnerLink);
+            if ((ref.Access & VIOGPU_WDDM_REFERENCE_WRITE) != 0)
+            {
+                ++share->PendingSurfaceWriters;
+                slot.PendingWriterCounted = TRUE;
+                InsertTailList(&share->PendingWriterOwners, &slot.PendingWriterOwnerLink);
+            }
             KeReleaseSpinLock(&g_VioGpuNativeAccessLock, accessIrql);
-            slot.PendingWriterCounted = TRUE;
-            submission->WriterRenderTicks = KeQueryPerformanceCounter(NULL).QuadPart;
+            if (slot.PendingWriterCounted)
+                submission->WriterRenderTicks = KeQueryPerformanceCounter(NULL).QuadPart;
         }
         ++submission->ImportCount;
     }
@@ -5036,18 +5159,75 @@ NTSTATUS PinNativeSubmitImports(VIOGPU_WDDM_SUBMISSION *submission, const VIOGPU
     return status;
 }
 
+/* Linearize scheduler acceptance with display reservation. Render-prepared
+ * pins/owner links remain intact; only a successful SubmitCommand claim adds
+ * the write obligation that display must drain. No host work runs here. */
+__declspec(noinline) __declspec(code_seg(".text"))
+static BOOLEAN ClaimNativeSubmittedWriterImports(VIOGPU_WDDM_SUBMISSION *submission,
+                                                 LONG expectedState)
+{
+    /* No-import Render never enters the lazily initialized share registry. */
+    if (submission->ImportCount == 0)
+        return InterlockedCompareExchange(&submission->State,
+                                           VioGpuWddmSubmissionSubmitClaimed,
+                                           expectedState) == expectedState;
+    KIRQL irql;
+    KeAcquireSpinLock(&g_VioGpuNativeAccessLock, &irql);
+    const BOOLEAN claimed = InterlockedCompareExchange(&submission->State,
+                                                       VioGpuWddmSubmissionSubmitClaimed,
+                                                       expectedState) == expectedState;
+    if (claimed)
+    {
+        for (UINT i = 0; i < submission->ImportCount; ++i)
+        {
+            auto &import = submission->Imports[i];
+            if (!import.PendingWriterCounted)
+                continue;
+            NT_ASSERT(!import.SubmittedWriterCounted);
+            auto share = static_cast<VIOGPU_WDDM_NATIVE_SHARE_ENTRY *>(import.Share);
+            ++share->SubmittedSurfaceWriters;
+            import.SubmittedWriterCounted = TRUE;
+        }
+    }
+    KeReleaseSpinLock(&g_VioGpuNativeAccessLock, irql);
+    return claimed;
+}
+
 /* Exactly once per counted import: at retirement, or at unpin when the
  * submission never retired. Caller holds g_VioGpuNativeAccessLock. */
 __declspec(code_seg(".text"))
 static VOID ReleasePendingSurfaceWriterLocked(_Inout_ VIOGPU_WDDM_SUBMISSION_IMPORT *import)
 {
+    if (import->SubmittedWriterCounted)
+    {
+        import->SubmittedWriterCounted = FALSE;
+        auto share = static_cast<VIOGPU_WDDM_NATIVE_SHARE_ENTRY *>(import->Share);
+        NT_ASSERT(share->SubmittedSurfaceWriters > 0);
+        if (--share->SubmittedSurfaceWriters == 0)
+        {
+            SignalNativeAccessChangedLocked(share);
+            if (share->RefreshRequested) share->Adapter->RequestNativeAhbRefreshWork();
+        }
+    }
+    if (import->PendingUserCounted)
+    {
+        import->PendingUserCounted = FALSE;
+        auto share = static_cast<VIOGPU_WDDM_NATIVE_SHARE_ENTRY *>(import->Share);
+        RemoveEntryList(&import->PendingUserOwnerLink);
+        InitializeListHead(&import->PendingUserOwnerLink);
+        NT_ASSERT(share->PendingSurfaceUsers > 0);
+        if (--share->PendingSurfaceUsers == 0)
+            SignalNativeAccessChangedLocked(share);
+    }
     if (!import->PendingWriterCounted)
         return;
     import->PendingWriterCounted = FALSE;
     auto share = static_cast<VIOGPU_WDDM_NATIVE_SHARE_ENTRY *>(import->Share);
+    RemoveEntryList(&import->PendingWriterOwnerLink);
+    InitializeListHead(&import->PendingWriterOwnerLink);
     if (--share->PendingSurfaceWriters == 0)
     {
-        KeSetEvent(&share->AccessChanged, IO_NO_INCREMENT, FALSE);
+        SignalNativeAccessChangedLocked(share);
         if (share->RefreshRequested) share->Adapter->RequestNativeAhbRefreshWork();
     }
 }
@@ -5165,10 +5345,10 @@ NTSTATUS AdmitNativeSubmitImports(VIOGPU_WDDM_SUBMISSION *submission)
         }
         if (!VioGpuNativeAhbCanAccess(&share->Access, access))
             status = STATUS_PENDING;
-        /* Owner writes published before this import rendered must retire first:
-         * the owner published them without waiting (VIOGPU_WDDM_NATIVE_PUBLISH). */
+        /* Wait for the publish observed when this import was pinned. A later
+         * publish belongs to a later reader, not to this parked submission. */
         if (!share->HostSurface && allocation != NULL && submission->ContextId != share->OwnerContextId &&
-            InterlockedCompareExchange64(&allocation->OwnerWritesRetired, 0, 0) < share->PublishedOwnerWrites)
+            InterlockedCompareExchange64(&allocation->OwnerWritesRetired, 0, 0) < submission->Imports[i].RequiredOwnerWrites)
             status = STATUS_PENDING;
         if ((access & VIOGPU_WDDM_REFERENCE_WRITE) != 0 && share->HostSurface &&
             !share->Access.PresentPending && share->Access.Sequence != share->Access.ReleasedSequence &&
@@ -5258,7 +5438,7 @@ VOID RetireNativeSubmitImports(VIOGPU_WDDM_SUBMISSION *submission, BOOLEAN confi
             if (share->HostSurface && !share->Access.Writer && share->Access.Readers == 0)
             {
                 KeSetEvent(&share->ProducersIdle, IO_NO_INCREMENT, FALSE);
-                KeSetEvent(&share->AccessChanged, IO_NO_INCREMENT, FALSE);
+                SignalNativeAccessChangedLocked(share);
                 if (share->RefreshRequested) share->Adapter->RequestNativeAhbRefreshWork();
             }
         }
@@ -5304,11 +5484,25 @@ static VOID NativeAhbPresentAccepted(PVOID opaque, VIOGPU_HOST_CONTEXT_RESULT re
         share->Access.Poisoned = true;
     }
     share->Access.PresentPending = false;
-    KeSetEvent(&share->AccessChanged, IO_NO_INCREMENT, FALSE);
+    SignalNativeAccessChangedLocked(share);
     if (share->RefreshRequested) share->Adapter->RequestNativeAhbRefreshWork();
     pending->Result = accepted ? VioGpuHostContextConfirmed : VioGpuHostContextUnknown;
     WakeNativeImportWaitersLocked(share->Adapter);
+    if (VioGpuNativeTimingEnabled())
+    {
+        VioGpuNativeTimingId id = {};
+        id.Adapter = reinterpret_cast<ULONG_PTR>(share->Adapter);
+        id.Resource = resourceId;
+        id.Generation = share->SurfaceResetGeneration;
+        id.HostOperation = sequence;
+        id.Status = static_cast<UINT>(result);
+        id.Flags = share->Access.Poisoned ? 1U : 0U;
+        VioGpuNativeTimingEmit(VioGpuTimingPresentConsumed, id);
+    }
     KeReleaseSpinLock(&g_VioGpuNativeAccessLock, irql);
+    // Only genuine direct acceptance replaces an owned snapshot. A bind or
+    // refused present has not changed the Android consumer's current image.
+    if (accepted) share->Adapter->ForgetNativeBltScanout(0, share->SurfaceResetGeneration);
     /* At most 64 records per resource across its lifetime. Host diagnostics
      * map this resource/generation to the Android buffer identity. */
     if (accepted && (share->PresentCount <= 4 || (share->PresentCount & (share->PresentCount - 1)) == 0))
@@ -5484,6 +5678,10 @@ NTSTATUS ExecuteHostSurfacePaging(VIOGPU_WDDM_PAGING_TRANSACTION *transaction, V
     }
 
     SIZE_T completed = status == STATUS_SUCCESS && (pageIn || pageOut) ? transaction->TransferSize : 0;
+    const BOOLEAN pagingTransfer = status == STATUS_SUCCESS && !bookkeepingOnly &&
+                                   completed < transaction->TransferSize;
+    if (pagingTransfer)
+        adapter->BeginNativeAhbPagingTransfer();
     while (status == STATUS_SUCCESS && !bookkeepingOnly && completed < transaction->TransferSize)
     {
         if (adapter->IsHardwareResetRequested() || InterlockedCompareExchange(work->CancelRequested, 0, 0) != 0)
@@ -5545,7 +5743,7 @@ NTSTATUS ExecuteHostSurfacePaging(VIOGPU_WDDM_PAGING_TRANSACTION *transaction, V
         share->Access.Writer = false;
         KeSetEvent(&share->ProducersIdle, IO_NO_INCREMENT, FALSE);
         if (share->RefreshRequested) share->Adapter->RequestNativeAhbRefreshWork();
-        KeSetEvent(&share->AccessChanged, IO_NO_INCREMENT, FALSE);
+        SignalNativeAccessChangedLocked(share);
         WakeNativeImportWaitersLocked(adapter);
         KeReleaseSpinLock(&g_VioGpuNativeAccessLock, irql);
         if (lockStatus == STATUS_SUCCESS)
@@ -5573,6 +5771,8 @@ NTSTATUS ExecuteHostSurfacePaging(VIOGPU_WDDM_PAGING_TRANSACTION *transaction, V
         adapter->RequestHardwareResetAtAnyIrql();
     }
     InterlockedDecrement(&share->AsyncReferences);
+    if (pagingTransfer)
+        adapter->EndNativeAhbPagingTransfer();
     return status != STATUS_SUCCESS && NT_SUCCESS(status) ? STATUS_DEVICE_NOT_READY : status;
 }
 
@@ -5593,7 +5793,155 @@ static volatile LONG g_VioGpuHostSurfacePhaseUsec[3];
  * ourselves every half millisecond: the host has usually answered long before
  * its interrupt is delivered to a busy guest. timeout is a relative 100 ns
  * interval, as KeWaitForSingleObject takes it. */
-static NTSTATUS WaitPollingControlQueue(_In_ VioGpuDod *adapter, _In_ PKEVENT event, _In_ LONGLONG timeout)
+/* Observe under the existing share lock without changing its predicate.
+ * This describes the state at AccessQpc, not every earlier wait iteration. */
+__declspec(noinline) __declspec(code_seg(".text"))
+static VOID CaptureNativeFlipAccessLocked(VIOGPU_WDDM_NATIVE_SHARE_ENTRY *share,
+                                          VIOGPU_MMIO_FLIP_DIAGNOSTIC *sample)
+{
+    sample->AccessQpc = KeQueryPerformanceCounter(NULL).QuadPart;
+    sample->AccessSamplePhase = sample->Phase;
+    sample->ShareToken = reinterpret_cast<ULONG_PTR>(share);
+    sample->ShareKey = share->Key;
+    sample->ResourceId = share->ResourceId;
+    sample->ResetGeneration = share->SurfaceResetGeneration;
+    sample->Sequence = share->Access.Sequence;
+    sample->ReleasedSequence = share->Access.ReleasedSequence;
+    sample->AccessChangeSequence = share->AccessChangeSequence;
+    sample->Readers = share->Access.Readers;
+    sample->PendingWriters = share->PendingSurfaceWriters;
+    sample->PendingUsers = share->PendingSurfaceUsers;
+    sample->AccessFlags = (share->SurfaceResident ? 1U : 0U) |
+        (share->Access.Poisoned ? 2U : 0U) | (share->Access.Writer ? 4U : 0U) |
+        (share->Access.PresentPending ? 8U : 0U) | (share->Access.WaitPending ? 16U : 0U) |
+        (share->RefreshPending ? 32U : 0U) | (share->RefreshRequested ? 64U : 0U);
+}
+
+/* The polling caller is pageable. Keep the complete raised-IRQL interval,
+ * including lock acquisition/release instructions, in this resident helper. */
+__declspec(noinline) __declspec(code_seg(".text"))
+static VOID CaptureNativeFlipWaitState(VioGpuDod *adapter,
+                                       VIOGPU_WDDM_NATIVE_SHARE_ENTRY *share,
+                                       VIOGPU_MMIO_FLIP_DIAGNOSTIC *sample)
+{
+    KIRQL irql;
+    KeAcquireSpinLock(&g_VioGpuNativeAccessLock, &irql);
+    CaptureNativeFlipAccessLocked(share, sample);
+    adapter->CaptureNativeMmioFlipDispatch(sample);
+    KeReleaseSpinLock(&g_VioGpuNativeAccessLock, irql);
+}
+
+/* Capture only the writer-owned imports that are already linked to this
+ * share. The access lock protects list membership and submission lifetime;
+ * the adapter helper takes the passive lock for each embedded Work. */
+__declspec(noinline) __declspec(code_seg(".text"))
+static VOID CaptureNativePendingOwnersLocked(VioGpuDod *adapter,
+                                             VIOGPU_WDDM_NATIVE_SHARE_ENTRY *share,
+                                             const VIOGPU_MMIO_FLIP_DIAGNOSTIC *terminal,
+                                             VIOGPU_NATIVE_PENDING_OWNER_DIAGNOSTIC *record)
+{
+    RtlZeroMemory(record, sizeof(*record));
+    record->Schema = 1;
+    record->Bytes = sizeof(*record);
+    record->CaptureQpc = KeQueryPerformanceCounter(NULL).QuadPart;
+    record->ShareToken = reinterpret_cast<ULONG_PTR>(share);
+    record->ShareKey = share->Key;
+    record->SurfaceResetGeneration = share->SurfaceResetGeneration;
+    record->ResourceId = share->ResourceId;
+    record->FlipQpc = terminal->FlipQpc;
+    record->ApplyQpc = terminal->ApplyQpc;
+    record->TerminalAccessQpc = terminal->AccessQpc;
+    record->Branch = terminal->Branch;
+    record->Phase = terminal->Phase;
+    record->AccessLoops = terminal->AccessLoops;
+    record->AccessWaitStatus = terminal->AccessWaitStatus;
+    record->IdleWaitStatus = terminal->IdleWaitStatus;
+    record->AcceptWaitStatus = terminal->AcceptWaitStatus;
+    record->Flags = 1; /* observations from different lock/interlocked domains */
+    record->PendingUsers = share->PendingSurfaceUsers;
+    record->PendingWriters = share->PendingSurfaceWriters;
+    record->LockDomainMask = 1; /* access lock; bit 2 is set per owner work sample */
+    for (PLIST_ENTRY link = share->PendingWriterOwners.Flink;
+         link != &share->PendingWriterOwners && record->CapturedWriters < VIOGPU_NATIVE_PENDING_OWNER_LIMIT;
+         link = link->Flink)
+    {
+        auto import = CONTAINING_RECORD(link, VIOGPU_WDDM_SUBMISSION_IMPORT, PendingWriterOwnerLink);
+        auto submission = import->Submission;
+        auto &owner = record->Owners[record->CapturedWriters++];
+        if (submission == NULL)
+            continue;
+        owner.SubmissionToken = reinterpret_cast<ULONG_PTR>(submission);
+        owner.ContextToken = reinterpret_cast<ULONG_PTR>(submission->Context);
+        owner.ResetGeneration = submission->ResetGeneration;
+        owner.ContextId = submission->ContextId;
+        owner.Generation = submission->Generation;
+        owner.UmdFenceId = submission->UmdFenceId;
+        owner.ImportSlot = static_cast<ULONG>(import - submission->Imports);
+        owner.SubmissionState = InterlockedCompareExchange(&submission->State, 0, 0);
+        owner.CancelRequested = InterlockedCompareExchange(&submission->CancelRequested, 0, 0);
+        owner.ImportWaiting = submission->ImportWaiting ? 1U : 0U;
+        owner.ImportsAdmitted = submission->ImportsAdmitted ? 1U : 0U;
+        owner.ValidMask = 0x07; /* identity, interlocked submission state, access flags */
+        adapter->CaptureNativePendingOwnerWork(&submission->Work, &owner);
+        owner.ValidMask |= 0x08;
+        /* Each stage names a sampled fact. StateHostIssued does not prove a
+         * host queue call completed; ImportsHostIssued is not synchronized
+         * here and is intentionally not read. Preserve all raw fields. */
+        owner.Stage = owner.SubmissionState == VioGpuWddmSubmissionQuarantined ? VioGpuNativePendingOwnerQuarantined :
+            owner.ImportWaiting ? VioGpuNativePendingOwnerWaitingForAccess :
+            owner.ImportsAdmitted ? VioGpuNativePendingOwnerAdmitted :
+            owner.WorkState == VioGpuNativePassiveWorkQueued ? VioGpuNativePendingOwnerWorkQueued :
+            owner.WorkState == VioGpuNativePassiveWorkWorkerOwned ? VioGpuNativePendingOwnerWorkWorkerOwned :
+            owner.WorkState == VioGpuNativePassiveWorkHostPending ? VioGpuNativePendingOwnerWorkHostPending :
+            owner.SubmissionState <= VioGpuWddmSubmissionPatched ? VioGpuNativePendingOwnerRenderPrepared :
+            VioGpuNativePendingOwnerUnknown;
+        record->LockDomainMask = 3; /* access then passive */
+    }
+    record->Truncated = record->PendingWriters > static_cast<LONG>(record->CapturedWriters) ? 1U : 0U;
+}
+
+/* Failure-only terminal observation. The caller still owns the share's async
+ * pin. Keep the complete existing access->passive lock interval resident.
+ * Blocked is classified from this observation; it never changes admission.
+ * This generic terminal classification does not identify a writer's owner. */
+__declspec(noinline) __declspec(code_seg(".text"))
+static VOID CaptureNativeFlipTerminalState(VioGpuDod *adapter,
+                                           VIOGPU_WDDM_NATIVE_SHARE_ENTRY *share,
+                                           const VIOGPU_MMIO_FLIP_DIAGNOSTIC *diagnostic,
+                                           VIOGPU_MMIO_FLIP_DIAGNOSTIC *failureDiagnostic)
+{
+    if (diagnostic == NULL || failureDiagnostic == NULL) return;
+    *failureDiagnostic = *diagnostic;
+    failureDiagnostic->Schema = 2;
+    /* A threshold active-work observation must not survive an absent active
+     * work at the terminal observation. CaptureDispatch only fills a live one. */
+    failureDiagnostic->ActiveWorkToken = 0;
+    failureDiagnostic->ActiveWorkRoutineToken = 0;
+    failureDiagnostic->ActiveWorkContextToken = 0;
+    failureDiagnostic->ActiveWorkState = 0;
+    failureDiagnostic->ActiveWorkFenceId = 0;
+    KIRQL irql;
+    KeAcquireSpinLock(&g_VioGpuNativeAccessLock, &irql);
+    CaptureNativeFlipAccessLocked(share, failureDiagnostic);
+    failureDiagnostic->Blocked = share->RefreshPending ? 1U :
+        !share->SurfaceResident || share->Access.Poisoned ? 2U :
+        share->PendingSurfaceWriters != 0 ? 4U :
+        share->Access.Writer || share->Access.Readers != 0 ? 7U :
+        share->Access.WaitPending ? 6U :
+        share->Access.Sequence != share->Access.ReleasedSequence ? 5U :
+        share->Access.PresentPending ? 0U : 7U;
+    adapter->CaptureNativeMmioFlipDispatch(failureDiagnostic);
+    VIOGPU_NATIVE_PENDING_OWNER_DIAGNOSTIC owners = {};
+    CaptureNativePendingOwnersLocked(adapter, share, failureDiagnostic, &owners);
+    KeReleaseSpinLock(&g_VioGpuNativeAccessLock, irql);
+    adapter->LatchNativePendingOwnerDiagnostic(&owners);
+}
+
+static NTSTATUS WaitPollingControlQueue(_In_ VioGpuDod *adapter, _In_ PKEVENT event, _In_ LONGLONG timeout,
+                                        _In_opt_ volatile LONG64 *changeSequence = NULL,
+                                        _In_ LONG64 observedSequence = 0,
+                                        _In_opt_ VIOGPU_WDDM_NATIVE_SHARE_ENTRY *diagnosticShare = NULL,
+                                        _Inout_opt_ VIOGPU_MMIO_FLIP_DIAGNOSTIC *diagnostic = NULL)
 {
     PAGED_CODE();
     LARGE_INTEGER frequency;
@@ -5602,10 +5950,22 @@ static NTSTATUS WaitPollingControlQueue(_In_ VioGpuDod *adapter, _In_ PKEVENT ev
     slice.QuadPart = -5000;
     for (;;)
     {
+        /* Another AccessChanged waiter may have cleared the event after the
+         * state changed. Return to the caller's locked predicate check without
+         * changing the existing timeout, wait slice or control-poll cadence. */
+        if (changeSequence != NULL && InterlockedCompareExchange64(changeSequence, 0, 0) != observedSequence)
+            return STATUS_SUCCESS;
         NTSTATUS status = KeWaitForSingleObject(event, Executive, KernelMode, FALSE, &slice);
         if (status != STATUS_TIMEOUT)
             return status;
         const LONGLONG elapsed100ns = (KeQueryPerformanceCounter(NULL).QuadPart - start) * 10000000LL / frequency.QuadPart;
+        if (diagnostic != NULL && diagnosticShare != NULL && diagnostic->DispatchQpc == 0 &&
+            elapsed100ns >= 20000)
+        {
+            /* One bounded observation after the existing 2ms wait boundary.
+             * No extra wait/poll or timeout change; share is already async-pinned. */
+            CaptureNativeFlipWaitState(adapter, diagnosticShare, diagnostic);
+        }
         if (elapsed100ns >= -timeout)
             return STATUS_TIMEOUT;
         adapter->CountDisplayEvent(VioGpuHostSurfaceControlPolls);
@@ -5640,9 +6000,20 @@ static VOID NativeAhbRefreshCompleted(PVOID opaque, VIOGPU_HOST_CONTEXT_RESULT r
     // here: only WAIT_RELEASE reports that the current sequence is reusable.
     share->RefreshPending = FALSE;
     share->Access.PresentPending = false;
-    KeSetEvent(&share->AccessChanged, IO_NO_INCREMENT, FALSE);
+    SignalNativeAccessChangedLocked(share);
     if (share->RefreshRequested) share->Adapter->RequestNativeAhbRefreshWork();
     WakeNativeImportWaitersLocked(share->Adapter);
+    if (VioGpuNativeTimingEnabled())
+    {
+        VioGpuNativeTimingId id = {};
+        id.Adapter = reinterpret_cast<ULONG_PTR>(share->Adapter);
+        id.Resource = resourceId;
+        id.Generation = share->SurfaceResetGeneration;
+        id.HostOperation = sequence;
+        id.Status = static_cast<UINT>(result);
+        id.Flags = share->Access.Poisoned ? 1U : 0U;
+        VioGpuNativeTimingEmit(VioGpuTimingRefreshConsumed, id);
+    }
     KeReleaseSpinLock(&g_VioGpuNativeAccessLock, irql);
     InterlockedDecrement(&share->AsyncReferences);
 }
@@ -5688,7 +6059,7 @@ static BOOLEAN EnsureNativeHostSurfaceBinding(VIOGPU_WDDM_NATIVE_SHARE_ENTRY *sh
             KIRQL irql;
             KeAcquireSpinLock(&g_VioGpuNativeAccessLock, &irql);
             share->Access.Poisoned = true;
-            KeSetEvent(&share->AccessChanged, IO_NO_INCREMENT, FALSE);
+            SignalNativeAccessChangedLocked(share);
             KeReleaseSpinLock(&g_VioGpuNativeAccessLock, irql);
         }
         return FALSE;
@@ -5702,15 +6073,21 @@ static BOOLEAN EnsureNativeHostSurfaceBinding(VIOGPU_WDDM_NATIVE_SHARE_ENTRY *sh
     return TRUE;
 }
 
+#include "native_blt_present.inl"
+
 __declspec(code_seg(".text"))
-NTSTATUS PresentHostSurface(VioGpuDod *adapter, VIOGPU_WDDM_ALLOCATION *allocation)
+NTSTATUS PresentHostSurface(VioGpuDod *adapter, VIOGPU_WDDM_ALLOCATION *allocation,
+                            VIOGPU_MMIO_FLIP_DIAGNOSTIC *diagnostic,
+                            VIOGPU_MMIO_FLIP_DIAGNOSTIC *failureDiagnostic)
 {
     PAGED_CODE();
     LARGE_INTEGER phaseFrequency;
     const LONGLONG phaseStart = KeQueryPerformanceCounter(&phaseFrequency).QuadPart;
+    if (diagnostic != NULL) { diagnostic->Branch = 1; diagnostic->Phase = 1; }
     for (UINT i = 0; i < ARRAYSIZE(g_VioGpuHostSurfacePhaseUsec); ++i)
         InterlockedExchange(&g_VioGpuHostSurfacePhaseUsec[i], 0);
-    if (!allocation->HostSurface || !adapter->IsNativeAhbScanoutEnabled() ||
+    if (!IsQualifiedScanoutPrimaryAllocation(allocation) || !allocation->HostSurface ||
+        !adapter->IsNativeAhbScanoutEnabled() ||
         !AcquireNativeShareRegistry(FALSE))
         return STATUS_DEVICE_NOT_READY;
     auto share = FindNativeShareByKeyLocked(adapter, allocation->ShareKey);
@@ -5731,6 +6108,15 @@ NTSTATUS PresentHostSurface(VioGpuDod *adapter, VIOGPU_WDDM_ALLOCATION *allocati
     }
     InterlockedIncrement(&share->AsyncReferences);
     ReleaseNativeShareRegistry();
+    if (VioGpuNativeTimingEnabled())
+    {
+        VioGpuNativeTimingId id = {};
+        id.Allocation = reinterpret_cast<ULONG_PTR>(allocation);
+        id.Adapter = reinterpret_cast<ULONG_PTR>(adapter);
+        id.Resource = share->ResourceId;
+        id.Generation = share->SurfaceResetGeneration;
+        VioGpuNativeTimingEmit(VioGpuTimingBind, id);
+    }
     KIRQL irql;
     LARGE_INTEGER timeout;
     timeout.QuadPart = -5LL * 1000 * 1000 * 10;
@@ -5746,14 +6132,25 @@ NTSTATUS PresentHostSurface(VioGpuDod *adapter, VIOGPU_WDDM_ALLOCATION *allocati
         BOOLEAN queueWait = FALSE;
         BOOLEAN writersPending = FALSE;
         ULONGLONG sequence = 0;
+        LONG64 accessChangeSequence = 0;
         KeAcquireSpinLock(&g_VioGpuNativeAccessLock, &irql);
         KeClearEvent(&share->AccessChanged);
+        accessChangeSequence = InterlockedCompareExchange64(&share->AccessChangeSequence, 0, 0);
+        if (diagnostic != NULL)
+        {
+            ++diagnostic->AccessLoops;
+            /* Preserve the threshold sample; later retries cannot rewrite it. */
+            if (diagnostic->DispatchQpc == 0) CaptureNativeFlipAccessLocked(share, diagnostic);
+        }
         if (share->RefreshPending)
         {
+            if (diagnostic != NULL && diagnostic->DispatchQpc == 0) diagnostic->Blocked = 1;
             // An event-owned reservation may precede this ordinary flip.
             // Do not fail the flip or steal its reservation while it completes.
             KeReleaseSpinLock(&g_VioGpuNativeAccessLock, irql);
-            status = WaitPollingControlQueue(adapter, &share->AccessChanged, timeout.QuadPart);
+            status = WaitPollingControlQueue(adapter, &share->AccessChanged, timeout.QuadPart,
+                                             &share->AccessChangeSequence, accessChangeSequence, share, diagnostic);
+            if (diagnostic != NULL) diagnostic->AccessWaitStatus = static_cast<ULONG>(status);
             if (status == STATUS_SUCCESS) continue;
             break;
         }
@@ -5767,10 +6164,10 @@ NTSTATUS PresentHostSurface(VioGpuDod *adapter, VIOGPU_WDDM_ALLOCATION *allocati
         }
         else if (usable && !held && !share->Access.WaitPending)
         {
-            /* A write rendered before this flip may still wait in VidSch.
-             * Reserving would refuse its admission (PresentPending), so let
-             * it retire first; its retirement signals AccessChanged. */
-            if (share->PendingSurfaceWriters == 0)
+            /* Drain accepted scheduler writes before reserving. A future
+             * Render-prepared import is only a pin; later admission still
+             * observes PresentPending and the retained consumer sequence. */
+            if (share->SubmittedSurfaceWriters == 0)
             {
                 share->Access.PresentPending = true;
                 reserved = TRUE;
@@ -5788,17 +6185,23 @@ NTSTATUS PresentHostSurface(VioGpuDod *adapter, VIOGPU_WDDM_ALLOCATION *allocati
             InterlockedIncrement(&share->AsyncReferences);
             queueWait = TRUE;
         }
+        if (diagnostic != NULL && diagnostic->DispatchQpc == 0)
+            diagnostic->Blocked = !usable ? 2U : front ? 3U : reserved ? 0U :
+                writersPending ? 4U : held ? 5U : share->Access.WaitPending ? 6U : 7U;
         KeReleaseSpinLock(&g_VioGpuNativeAccessLock, irql);
         if (queueWait && !adapter->QueueNativeAhbOperation(share->ResourceId, share->SurfaceResetGeneration,
                                                           sequence, FALSE, NativeAhbReleaseObserved, share))
             NativeAhbReleaseObserved(share, VioGpuHostContextNotSubmitted, share->ResourceId, sequence);
         if (!usable || front || reserved || status != STATUS_SUCCESS || (!queueWait && !held && !writersPending))
             break;
-        status = WaitPollingControlQueue(adapter, &share->AccessChanged, timeout.QuadPart);
+        status = WaitPollingControlQueue(adapter, &share->AccessChanged, timeout.QuadPart,
+                                         &share->AccessChangeSequence, accessChangeSequence, share, diagnostic);
+        if (diagnostic != NULL) diagnostic->AccessWaitStatus = static_cast<ULONG>(status);
     }
     LONGLONG phaseEnd = KeQueryPerformanceCounter(NULL).QuadPart;
     LONG phaseUsec = FlipTicksToUsec(phaseEnd - phaseStart, phaseFrequency.QuadPart);
     InterlockedExchange(&g_VioGpuHostSurfacePhaseUsec[0], phaseUsec);
+    if (diagnostic != NULL) diagnostic->AccessUsec = phaseUsec;
     if (phaseUsec > 2000)
         adapter->CountDisplayEvent(VioGpuHostSurfaceReleaseWaitOver2ms);
     if (!NativeHostSurfaceBindingCurrent(share))
@@ -5806,8 +6209,9 @@ NTSTATUS PresentHostSurface(VioGpuDod *adapter, VIOGPU_WDDM_ALLOCATION *allocati
         KeAcquireSpinLock(&g_VioGpuNativeAccessLock, &irql);
         if (reserved) share->Access.PresentPending = false;
         share->RefreshRequested = FALSE;
-        KeSetEvent(&share->AccessChanged, IO_NO_INCREMENT, FALSE);
+        SignalNativeAccessChangedLocked(share);
         KeReleaseSpinLock(&g_VioGpuNativeAccessLock, irql);
+        CaptureNativeFlipTerminalState(adapter, share, diagnostic, failureDiagnostic);
         InterlockedDecrement(&share->AsyncReferences);
         return STATUS_DEVICE_NOT_READY;
     }
@@ -5818,12 +6222,19 @@ NTSTATUS PresentHostSurface(VioGpuDod *adapter, VIOGPU_WDDM_ALLOCATION *allocati
     }
     if (!reserved)
     {
+        CaptureNativeFlipTerminalState(adapter, share, diagnostic, failureDiagnostic);
         InterlockedDecrement(&share->AsyncReferences);
         return STATUS_DEVICE_NOT_READY;
     }
     LONGLONG phaseBegin = KeQueryPerformanceCounter(NULL).QuadPart;
+    if (diagnostic != NULL) diagnostic->Phase = 2;
     status = KeWaitForSingleObject(&share->ProducersIdle, Executive, KernelMode, FALSE, &timeout);
     phaseEnd = KeQueryPerformanceCounter(NULL).QuadPart;
+    if (diagnostic != NULL)
+    {
+        diagnostic->IdleWaitStatus = static_cast<ULONG>(status);
+        diagnostic->IdleUsec = FlipTicksToUsec(phaseEnd - phaseBegin, phaseFrequency.QuadPart);
+    }
     if (FlipTicksToUsec(phaseEnd - phaseBegin, phaseFrequency.QuadPart) > 1000)
         adapter->CountDisplayEvent(VioGpuHostSurfaceIdleWaitOver1ms);
     UINT format = 0;
@@ -5840,16 +6251,22 @@ NTSTATUS PresentHostSurface(VioGpuDod *adapter, VIOGPU_WDDM_ALLOCATION *allocati
         status = STATUS_NO_MEMORY;
     if (status == STATUS_SUCCESS)
     {
+        // Producer/readers are idle and admission is reserved before taking
+        // this lock. PRESENT completion comes directly from the control DPC;
+        // it does not depend on the native submission dispatcher or paging.
+        VioGpuDod::NativePublicationScope publication(adapter, adapter->SupportsNativeBlt());
         UINT previous = 0;
         VIOGPU_PRIMARY_SCANOUT_LAYOUT layout = {share->Surface.Width, share->Surface.Height, format,
                                                share->Surface.Stride, static_cast<SIZE_T>(share->Size)};
         phaseBegin = KeQueryPerformanceCounter(NULL).QuadPart;
+        if (diagnostic != NULL) diagnostic->Phase = 3;
         const BOOLEAN scanoutConfirmed = adapter->Set2DScanout(0, share->ResourceId, layout.Width, layout.Height,
                                                                &previous, &layout, FALSE, TRUE) ==
                                          VioGpuHostContextConfirmed;
         phaseEnd = KeQueryPerformanceCounter(NULL).QuadPart;
         phaseUsec = FlipTicksToUsec(phaseEnd - phaseBegin, phaseFrequency.QuadPart);
         InterlockedExchange(&g_VioGpuHostSurfacePhaseUsec[1], phaseUsec);
+        if (diagnostic != NULL) diagnostic->ScanoutUsec = phaseUsec;
         if (phaseUsec > 2000)
             adapter->CountDisplayEvent(VioGpuHostSurfaceScanoutOver2ms);
         if (!scanoutConfirmed)
@@ -5872,10 +6289,13 @@ NTSTATUS PresentHostSurface(VioGpuDod *adapter, VIOGPU_WDDM_ALLOCATION *allocati
                                                   NativeAhbPresentAccepted, pending, FALSE,
                                                   share->ScanoutBinding.ResourceId ? &share->ScanoutBinding.Geometry : NULL))
                 NativeAhbPresentAccepted(pending, VioGpuHostContextNotSubmitted, share->ResourceId, 0);
-            status = WaitPollingControlQueue(adapter, &pending->Event, timeout.QuadPart);
+            if (diagnostic != NULL) diagnostic->Phase = 4;
+            status = WaitPollingControlQueue(adapter, &pending->Event, timeout.QuadPart, NULL, 0, share, diagnostic);
+            if (diagnostic != NULL) diagnostic->AcceptWaitStatus = static_cast<ULONG>(status);
             const LONGLONG wokeTicks = KeQueryPerformanceCounter(NULL).QuadPart;
             phaseUsec = FlipTicksToUsec(wokeTicks - phaseEnd, phaseFrequency.QuadPart);
             InterlockedExchange(&g_VioGpuHostSurfacePhaseUsec[2], phaseUsec);
+            if (diagnostic != NULL) diagnostic->AcceptUsec = phaseUsec;
             if (phaseUsec > 2000)
             {
                 /* Delivery: host answer to the guest callback. Wake: callback
@@ -5904,6 +6324,8 @@ NTSTATUS PresentHostSurface(VioGpuDod *adapter, VIOGPU_WDDM_ALLOCATION *allocati
     delete pending;
     if (status != STATUS_SUCCESS)
     {
+        /* Observe before this function poisons the share or requests reset. */
+        CaptureNativeFlipTerminalState(adapter, share, diagnostic, failureDiagnostic);
         KeAcquireSpinLock(&g_VioGpuNativeAccessLock, &irql);
         RecordNativePoisonLocked(share, 4, presentStage, static_cast<ULONG>(status), 0);
         share->Access.Poisoned = true;
@@ -5917,12 +6339,14 @@ NTSTATUS PresentHostSurface(VioGpuDod *adapter, VIOGPU_WDDM_ALLOCATION *allocati
 }
 
 NTSTATUS PresentResidentHostSurface(VioGpuDod *adapter, VIOGPU_WDDM_ALLOCATION *allocation,
-                                    ULONGLONG expectedPlacement, BOOLEAN modeChange)
+                                    ULONGLONG expectedPlacement, BOOLEAN modeChange,
+                                    VIOGPU_MMIO_FLIP_DIAGNOSTIC *diagnostic,
+                                    VIOGPU_MMIO_FLIP_DIAGNOSTIC *failureDiagnostic)
 {
     NTSTATUS status = AcquireAllocationLifecycle(allocation);
     if (status != STATUS_SUCCESS)
         return NT_SUCCESS(status) ? STATUS_DEVICE_NOT_READY : status;
-    status = allocation->HostSurface && allocation->PlacementValid &&
+    status = IsQualifiedScanoutPrimaryAllocation(allocation) && allocation->HostSurface && allocation->PlacementValid &&
              allocation->PlacementOffset == expectedPlacement && EnsureStandard2DAllocationBacking(allocation)
                  ? AcquireAllocationSubmissionReference(allocation, adapter) : STATUS_DEVICE_NOT_READY;
     /* A paging producer can already own its writer lease and need this mutex.
@@ -5930,7 +6354,7 @@ NTSTATUS PresentResidentHostSurface(VioGpuDod *adapter, VIOGPU_WDDM_ALLOCATION *
     KeReleaseMutex(&allocation->LifecycleMutex, FALSE);
     if (status == STATUS_SUCCESS)
     {
-        status = PresentHostSurface(adapter, allocation);
+        status = PresentHostSurface(adapter, allocation, diagnostic, failureDiagnostic);
         if (status == STATUS_SUCCESS && modeChange)
             adapter->SetCrtcVsyncPrimaryAddress(expectedPlacement);
         ReleaseAllocationSubmissionReference(allocation);
@@ -6081,6 +6505,8 @@ static NTSTATUS HandleNativeSurfaceEscape(_In_ VioGpuDod *adapter, _In_ const DX
             else
             {
                 RtlZeroMemory(share, sizeof(*share));
+                InitializeListHead(&share->PendingUserOwners);
+                InitializeListHead(&share->PendingWriterOwners);
                 share->Adapter = adapter;
                 share->HostSurface = TRUE;
                 KeInitializeEvent(&share->ProducersIdle, NotificationEvent, TRUE);
@@ -6515,7 +6941,7 @@ VOID RevokeNativeShares(_In_ VioGpuDod *adapter, _In_ UINT resourceId)
             if (context->Signature == VIOGPU_WDDM_CONTEXT_SIGNATURE && ExAcquireRundownProtection(&context->Operations))
             {
                 VIOGPU_NATIVE_CONTEXT_SNAPSHOT snapshot = {};
-                if (VioGpuAdapter::AcquireNativeContextSnapshot(&context->NativeContext, &snapshot))
+                if (VioGpuAdapter::AcquireNativeContextSnapshot(NativeRegistration(context), &snapshot))
                 {
                     if (adapter->AcquireNativeSubmissionOperation())
                     {
@@ -6551,10 +6977,11 @@ static VOID FindNativeAllocationRangeByIova(_In_ VIOGPU_WDDM_CONTEXT *context,
     *resourceId = 0;
     *length = 0;
     *allocation = NULL;
+    VIOGPU_NATIVE_CONTEXT_REGISTRATION *registration = NativeRegistration(context);
     KIRQL oldIrql;
-    KeAcquireSpinLock(&context->NativeContext.BindingLock, &oldIrql);
-    for (PLIST_ENTRY link = context->NativeContext.AllocationRanges.Flink;
-         link != &context->NativeContext.AllocationRanges;
+    KeAcquireSpinLock(&registration->BindingLock, &oldIrql);
+    for (PLIST_ENTRY link = registration->AllocationRanges.Flink;
+         link != &registration->AllocationRanges;
          link = link->Flink)
     {
         VIOGPU_WDDM_ALLOCATION_RANGE *range = CONTAINING_RECORD(link, VIOGPU_WDDM_ALLOCATION_RANGE, Link);
@@ -6566,7 +6993,7 @@ static VOID FindNativeAllocationRangeByIova(_In_ VIOGPU_WDDM_CONTEXT *context,
             break;
         }
     }
-    KeReleaseSpinLock(&context->NativeContext.BindingLock, oldIrql);
+    KeReleaseSpinLock(&registration->BindingLock, oldIrql);
 }
 
 /* Runs under the context's binding spin lock, so it must not be paged. */
@@ -6579,10 +7006,11 @@ static VOID FindNativeAllocationRangeByResourceId(_In_ VIOGPU_WDDM_CONTEXT *cont
 {
     *iova = 0;
     *length = 0;
+    VIOGPU_NATIVE_CONTEXT_REGISTRATION *registration = NativeRegistration(context);
     KIRQL oldIrql;
-    KeAcquireSpinLock(&context->NativeContext.BindingLock, &oldIrql);
-    for (PLIST_ENTRY link = context->NativeContext.AllocationRanges.Flink;
-         link != &context->NativeContext.AllocationRanges;
+    KeAcquireSpinLock(&registration->BindingLock, &oldIrql);
+    for (PLIST_ENTRY link = registration->AllocationRanges.Flink;
+         link != &registration->AllocationRanges;
          link = link->Flink)
     {
         VIOGPU_WDDM_ALLOCATION_RANGE *range = CONTAINING_RECORD(link, VIOGPU_WDDM_ALLOCATION_RANGE, Link);
@@ -6593,7 +7021,7 @@ static VOID FindNativeAllocationRangeByResourceId(_In_ VIOGPU_WDDM_CONTEXT *cont
             break;
         }
     }
-    KeReleaseSpinLock(&context->NativeContext.BindingLock, oldIrql);
+    KeReleaseSpinLock(&registration->BindingLock, oldIrql);
 }
 
 __declspec(code_seg(".text"))
@@ -6632,6 +7060,8 @@ static NTSTATUS ExportNativeShareLocked(_In_ VioGpuDod *adapter,
             return STATUS_NO_MEMORY;
         }
         RtlZeroMemory(share, sizeof(*share));
+        InitializeListHead(&share->PendingUserOwners);
+        InitializeListHead(&share->PendingWriterOwners);
         share->Adapter = adapter;
         share->Key = NewNativeShareKeyLocked(adapter);
         share->ResourceId = resourceId;
@@ -6900,6 +7330,7 @@ static NTSTATUS HandleNativeShareEscapeLocked(_In_ VioGpuDod *adapter,
     NTSTATUS status = STATUS_SUCCESS;
     VIOGPU_NATIVE_CONTEXT_SNAPSHOT snapshot = {};
     BOOLEAN snapshotAcquired = FALSE;
+    BOOLEAN registryAcquired = FALSE;
     VIOGPU_WDDM_DEVICE *device = reinterpret_cast<VIOGPU_WDDM_DEVICE *>(escape->hDevice);
     if (context->Signature != VIOGPU_WDDM_CONTEXT_SIGNATURE || context->Type != VioGpuWddmContextNative ||
         context->Device != device || device->Signature != VIOGPU_WDDM_DEVICE_SIGNATURE || device->Adapter != adapter)
@@ -6907,17 +7338,36 @@ static NTSTATUS HandleNativeShareEscapeLocked(_In_ VioGpuDod *adapter,
         *stage = 6;
         status = STATUS_INVALID_HANDLE;
     }
+    else if ((status = AdmitNativeDomainShareUse(context)) != STATUS_SUCCESS)
+    {
+        /* Native sharing keeps its single-context ordering contract. Reserve
+         * it against child admission before registry lookup or host use. */
+        *stage = 12;
+    }
     else if (!adapter->IsDriverActive())
     {
         *stage = 7;
         status = STATUS_DEVICE_NOT_READY;
     }
-    else if (!VioGpuAdapter::AcquireNativeContextSnapshot(&context->NativeContext, &snapshot))
+    else if (!AcquireNativeShareRegistry(TRUE))
+    {
+        *stage = 11;
+        status = STATUS_DEVICE_NOT_READY;
+    }
+    else
+    {
+        /* RevokeNativeShares holds the registry while acquiring a context
+         * snapshot. Use that same order: a snapshot holds the adapter-wide
+         * lifecycle mutex until ReleaseNativeContextSnapshot. */
+        registryAcquired = TRUE;
+    }
+
+    if (NT_SUCCESS(status) && !VioGpuAdapter::AcquireNativeContextSnapshot(NativeRegistration(context), &snapshot))
     {
         *stage = 8;
         status = STATUS_DEVICE_NOT_READY;
     }
-    else
+    else if (NT_SUCCESS(status))
     {
         snapshotAcquired = TRUE;
         *importerContextId = snapshot.ContextId;
@@ -6938,28 +7388,23 @@ static NTSTATUS HandleNativeShareEscapeLocked(_In_ VioGpuDod *adapter,
 
     if (NT_SUCCESS(status))
     {
-        if (!AcquireNativeShareRegistry(TRUE))
+        switch (request->Opcode)
         {
-            *stage = 11;
-            status = STATUS_DEVICE_NOT_READY;
+        case VIOGPU_WDDM_ESCAPE_EXPORT_NATIVE:
+            status = ExportNativeShareLocked(adapter, context, &snapshot, request, stage);
+            break;
+        case VIOGPU_WDDM_ESCAPE_IMPORT_NATIVE:
+            status = ImportNativeShareLocked(adapter, context, &snapshot, request, stage, shareSize, hostResult,
+                                             ownerContextId, resourceId);
+            break;
+        default:
+            status = ReleaseNativeShareLocked(adapter, context, &snapshot, request, stage);
+            break;
         }
-        else
-        {
-            switch (request->Opcode)
-            {
-            case VIOGPU_WDDM_ESCAPE_EXPORT_NATIVE:
-                status = ExportNativeShareLocked(adapter, context, &snapshot, request, stage);
-                break;
-            case VIOGPU_WDDM_ESCAPE_IMPORT_NATIVE:
-                status = ImportNativeShareLocked(adapter, context, &snapshot, request, stage, shareSize, hostResult,
-                                                 ownerContextId, resourceId);
-                break;
-            default:
-                status = ReleaseNativeShareLocked(adapter, context, &snapshot, request, stage);
-                break;
-            }
-            ReleaseNativeShareRegistry();
-        }
+    }
+    if (registryAcquired)
+    {
+        ReleaseNativeShareRegistry();
     }
 
     if (NT_SUCCESS(status))
@@ -7056,7 +7501,7 @@ NTSTATUS QueryGpuTimestampInfo(VioGpuDod *adapter, const DXGKARG_ESCAPE *escape)
         status = STATUS_INVALID_HANDLE;
     }
     else if (adapter->IsDriverActive() &&
-             VioGpuAdapter::AcquireNativeContextSnapshot(&context->NativeContext, &snapshot))
+             VioGpuAdapter::AcquireNativeContextSnapshot(NativeRegistration(context), &snapshot))
     {
         snapshotAcquired = TRUE;
         if (snapshot.ResetGeneration == request.ExpectedResetGeneration && snapshot.ContextId != 0)
@@ -7146,7 +7591,7 @@ NTSTATUS QueryCompletedFenceInfo(VioGpuDod *adapter, const DXGKARG_ESCAPE *escap
     {
         status = STATUS_DEVICE_NOT_READY;
     }
-    else if (!VioGpuAdapter::AcquireNativeContextSnapshot(&context->NativeContext, &snapshot))
+    else if (!VioGpuAdapter::AcquireNativeContextSnapshot(NativeRegistration(context), &snapshot))
     {
         status = STATUS_DEVICE_NOT_READY;
     }
@@ -7538,8 +7983,11 @@ NTSTATUS ApplyRenderPrepatches(_Inout_ VIOGPU_WDDM_RENDER_COMMAND *header,
             BOOLEAN resident = FALSE;
             if (ResolveHostImportAllocation(refs[index], device, allocationList, allocationListSize, &resident) == NULL)
                 return STATUS_INVALID_HANDLE;
-            if (!resident)
-                *fullyPrepatched = FALSE;
+            /* Imports have no ordinary output patch location. Their stable
+             * resource/IOVA is appended by RepackNativeSubmitImports only
+             * after Pin retained the exact owner and Admit checked current
+             * residency. A last-known placement cannot make the translated
+             * ordinary BOs depend on a Patch callback for this import. */
         }
     }
     return STATUS_SUCCESS;
@@ -7616,7 +8064,7 @@ BOOLEAN VioGpuWddmValidateDiagnosticPrimary(VioGpuDod *adapter, HANDLE handle,
     auto allocation = reinterpret_cast<VIOGPU_WDDM_ALLOCATION *>(handle);
     if (!IsOwnedAllocation(allocation, adapter) ||
         AcquireAllocationSubmissionReference(allocation, adapter) != STATUS_SUCCESS) return FALSE;
-    BOOLEAN valid = IsScanoutPrimaryAllocation(allocation) &&
+    BOOLEAN valid = IsQualifiedScanoutPrimaryAllocation(allocation) &&
         allocation->Width == mode->Geometry.StorageWidth && allocation->Height == mode->Geometry.StorageHeight &&
         (allocation->Format == D3DDDIFMT_A8R8G8B8 || allocation->Format == D3DDDIFMT_X8R8G8B8) &&
         allocation->Pitch >= allocation->Width * 4 &&
@@ -7653,6 +8101,11 @@ VOID VioGpuWddmRefreshNativeScanout(VioGpuDod *adapter, BOOLEAN requested)
     // The host asynchronously waits for old consumer fences; this worker and
     // the control queue remain free to process ordinary paints and releases.
     adapter->AcquireFlipApply();
+    if (adapter->RefreshNativeBltScanout(requested))
+    {
+        adapter->ReleaseFlipApply();
+        return;
+    }
     VIOGPU_WDDM_NATIVE_SHARE_ENTRY *reserved = NULL;
     ULONGLONG sequence = 0;
     if (AcquireNativeShareRegistry(FALSE))
@@ -7675,7 +8128,7 @@ VOID VioGpuWddmRefreshNativeScanout(VioGpuDod *adapter, BOOLEAN requested)
             if (requested) share->RefreshRequested = TRUE;
             if (share->RefreshRequested && share->SurfaceResident && !share->Access.Poisoned &&
                 !share->Access.PresentPending && !share->Access.WaitPending && !share->Access.Writer &&
-                share->Access.Readers == 0 && share->PendingSurfaceWriters == 0 && share->Access.Sequence != 0)
+                share->Access.Readers == 0 && share->SubmittedSurfaceWriters == 0 && share->Access.Sequence != 0)
             {
                 share->RefreshRequested = FALSE;
                 share->RefreshPending = TRUE;
@@ -8301,6 +8754,28 @@ static NTSTATUS QueryNativeScanoutDiagnosticEscape(VioGpuDod *adapter, const DXG
     return STATUS_SUCCESS;
 }
 
+static NTSTATUS QueryNativeSurfaceCapabilitiesEscape(VioGpuDod *adapter, const DXGKARG_ESCAPE *escape)
+{
+    PAGED_CODE();
+    if (adapter == NULL || escape == NULL || escape->hDevice != NULL || escape->hContext != NULL ||
+        escape->Flags.Value != 0 || escape->pPrivateDriverData == NULL ||
+        escape->PrivateDriverDataSize != sizeof(VIOGPU_WDDM_NATIVE_SURFACE_CAPABILITIES))
+        return STATUS_INVALID_PARAMETER;
+    static_assert(sizeof(VIOGPU_WDDM_NATIVE_SURFACE_CAPABILITIES) == 40, "native capability ABI width");
+    VIOGPU_WDDM_NATIVE_SURFACE_CAPABILITIES request = {};
+    __try { RtlCopyMemory(&request, escape->pPrivateDriverData, sizeof(request)); }
+    __except (EXCEPTION_EXECUTE_HANDLER) { return STATUS_INVALID_USER_BUFFER; }
+    if (!IsCurrentAbiHeader(&request.Header, sizeof(request)) ||
+        request.Opcode != VIOGPU_WDDM_ESCAPE_QUERY_NATIVE_SURFACE_CAPABILITIES ||
+        request.Flags != 0 || request.ResetGeneration != 0 || request.Capabilities != 0 || request.Reserved != 0)
+        return STATUS_INVALID_PARAMETER;
+    if (!adapter->QueryNativeSurfaceCapabilities(&request.ResetGeneration, &request.Capabilities))
+        return STATUS_DEVICE_NOT_READY;
+    __try { RtlCopyMemory(escape->pPrivateDriverData, &request, sizeof(request)); }
+    __except (EXCEPTION_EXECUTE_HANDLER) { return STATUS_INVALID_USER_BUFFER; }
+    return STATUS_SUCCESS;
+}
+
 _Use_decl_annotations_ NTSTATUS APIENTRY VioGpuWddmEscape(CONST HANDLE hAdapter, CONST DXGKARG_ESCAPE *escape)
 {
     PAGED_CODE();
@@ -8350,8 +8825,9 @@ _Use_decl_annotations_ NTSTATUS APIENTRY VioGpuWddmEscape(CONST HANDLE hAdapter,
     }
     if (escape->PrivateDriverDataSize == sizeof(VIOGPU_WDDM_NATIVE_PUBLISH) && escape->pPrivateDriverData != NULL)
     {
-        /* Claim only a matching header and opcode; any other private escape of
-         * this size keeps reaching the display-only dispatcher below. */
+        /* Keep publication's existing dispatch rule. Capability discovery owns
+         * its opcode and validates the complete request in its handler; other
+         * private escapes of this size keep reaching the display dispatcher. */
         VIOGPU_WDDM_NATIVE_PUBLISH probe = {};
         __try
         {
@@ -8363,6 +8839,8 @@ _Use_decl_annotations_ NTSTATUS APIENTRY VioGpuWddmEscape(CONST HANDLE hAdapter,
         }
         if (IsCurrentAbiHeader(&probe.Header, sizeof(probe)) && probe.Opcode == VIOGPU_WDDM_ESCAPE_PUBLISH_NATIVE)
             return HandleNativePublishEscape(reinterpret_cast<VioGpuDod *>(hAdapter), escape);
+        if (probe.Opcode == VIOGPU_WDDM_ESCAPE_QUERY_NATIVE_SURFACE_CAPABILITIES)
+            return QueryNativeSurfaceCapabilitiesEscape(reinterpret_cast<VioGpuDod *>(hAdapter), escape);
     }
     if (escape->PrivateDriverDataSize == sizeof(VIOGPU_WDDM_NATIVE_SURFACE))
     {
@@ -9292,6 +9770,8 @@ _Use_decl_annotations_ NTSTATUS APIENTRY VioGpuWddmCreateDevice(CONST HANDLE hAd
     device->Adapter = reinterpret_cast<VioGpuDod *>(hAdapter);
     device->RuntimeDevice = createDevice->hDevice;
     device->ReferenceState = 0;
+    KeInitializeSpinLock(&device->DomainLock);
+    InitializeListHead(&device->NativeDomains);
     createDevice->hDevice = device;
     return STATUS_SUCCESS;
 }
@@ -9386,23 +9866,34 @@ _Use_decl_annotations_ NTSTATUS APIENTRY VioGpuWddmCreateContext(CONST HANDLE hD
     }
 
     VIOGPU_WDDM_CONTEXT_CREATE privateData = {};
+    VIOGPU_WDDM_CONTEXT_CREATE_SHARED sharedData = {};
+    BOOLEAN sharedDomain = FALSE;
     if (contextType == VioGpuWddmContextNative)
     {
         if (createContext->pPrivateDriverData == NULL ||
-            createContext->PrivateDriverDataSize != sizeof(VIOGPU_WDDM_CONTEXT_CREATE))
+            (createContext->PrivateDriverDataSize != sizeof(VIOGPU_WDDM_CONTEXT_CREATE) &&
+             createContext->PrivateDriverDataSize != sizeof(VIOGPU_WDDM_CONTEXT_CREATE_SHARED)))
         {
             return STATUS_INVALID_PARAMETER;
         }
         __try
         {
             RtlCopyMemory(&privateData, createContext->pPrivateDriverData, sizeof(privateData));
+            sharedDomain = createContext->PrivateDriverDataSize == sizeof(sharedData);
+            if (sharedDomain)
+            {
+                RtlCopyMemory(&sharedData, createContext->pPrivateDriverData, sizeof(sharedData));
+                privateData = sharedData.Base;
+            }
         }
         __except (EXCEPTION_EXECUTE_HANDLER)
         {
             return STATUS_INVALID_USER_BUFFER;
         }
-        if (!IsCurrentAbiHeader(&privateData.Header, sizeof(privateData)) || privateData.ExpectedResetGeneration == 0 ||
-            privateData.Flags != VIOGPU_WDDM_CONTEXT_FLAGS_NONE || privateData.Reserved != 0)
+        if (!IsCurrentAbiHeader(&privateData.Header, sharedDomain ? sizeof(sharedData) : sizeof(privateData)) ||
+            privateData.ExpectedResetGeneration == 0 || privateData.Reserved != 0 ||
+            privateData.Flags != (sharedDomain ? VIOGPU_WDDM_CONTEXT_SHARED_DOMAIN : VIOGPU_WDDM_CONTEXT_FLAGS_NONE) ||
+            (sharedDomain && (sharedData.AllocationContextId == 0 || sharedData.Reserved != 0)))
         {
             return STATUS_GRAPHICS_DRIVER_MISMATCH;
         }
@@ -9438,6 +9929,7 @@ _Use_decl_annotations_ NTSTATUS APIENTRY VioGpuWddmCreateContext(CONST HANDLE hD
     RtlZeroMemory(context->UmdFences, sizeof(context->UmdFences));
     context->SubmittedUmdFence = 0;
     context->CompletedUmdFence = 0;
+    context->UnconfirmedHostUse = 0;
     context->Device = device;
     context->RuntimeContext = NULL;
     context->Type = contextType;
@@ -9445,21 +9937,57 @@ _Use_decl_annotations_ NTSTATUS APIENTRY VioGpuWddmCreateContext(CONST HANDLE hD
     context->DeferredAdapter = NULL;
     context->NodeOrdinal = createContext->NodeOrdinal;
     context->EngineAffinity = createContext->EngineAffinity;
+    InitializeListHead(&context->DomainLink);
     KeInitializeSpinLock(&context->NativeContext.BindingLock);
     InitializeListHead(&context->NativeContext.AllocationRanges);
     InitializeListHead(&context->PendingSubmissions);
     context->NativeContext.State = contextType == VioGpuWddmContextNative ? VioGpuNativeContextAllocated
                                                                           : VioGpuNativeContextDead;
 
-    NTSTATUS status = contextType == VioGpuWddmContextNative ? device->Adapter->CreateNativeContext(&context->NativeContext,
-                                                                                                    privateData.ExpectedResetGeneration)
-                                                             : STATUS_SUCCESS;
-    if (!NT_SUCCESS(status))
+    NTSTATUS status = STATUS_SUCCESS;
+    if (contextType == VioGpuWddmContextNative)
+    {
+        if (sharedDomain)
+        {
+            status = AttachNativeDomain(context, sharedData.AllocationContextId, privateData.ExpectedResetGeneration);
+            if (status == STATUS_SUCCESS)
+            {
+                VIOGPU_NATIVE_CONTEXT_SNAPSHOT snapshot = {};
+                BOOLEAN acquired = VioGpuAdapter::AcquireNativeContextSnapshot(NativeRegistration(context), &snapshot);
+                if (!acquired || snapshot.ResetGeneration != privateData.ExpectedResetGeneration ||
+                    snapshot.ContextId != sharedData.AllocationContextId)
+                {
+                    status = STATUS_DEVICE_NOT_READY;
+                }
+                if (acquired)
+                {
+                    VioGpuAdapter::ReleaseNativeContextSnapshot(&snapshot);
+                }
+                if (status != STATUS_SUCCESS)
+                {
+                    DetachNativeDomain(context);
+                }
+            }
+        }
+        else
+        {
+            status = device->Adapter->CreateNativeContext(&context->NativeContext, privateData.ExpectedResetGeneration);
+            if (status == STATUS_SUCCESS)
+            {
+                PublishNativeDomain(context);
+            }
+        }
+    }
+    if (status != STATUS_SUCCESS)
     {
         context->Signature = 0;
         delete context;
         DereferenceDevice(device);
-        return status;
+        // The native constructor may fail to acquire lifecycle/host resources.
+        // Publish only a completed context, never a positive wait status. The
+        // backend diagnostics retain the original error; CreateContext's DDI
+        // contract exposes resource-construction failure as STATUS_NO_MEMORY.
+        return STATUS_NO_MEMORY;
     }
 
     RtlZeroMemory(&createContext->ContextInfo, sizeof(createContext->ContextInfo));
@@ -9611,6 +10139,14 @@ _Use_decl_annotations_ NTSTATUS APIENTRY VioGpuWddmDestroyContext(CONST HANDLE h
     if (context == NULL || context->Signature != VIOGPU_WDDM_CONTEXT_SIGNATURE || KeGetCurrentIrql() != PASSIVE_LEVEL)
     {
         return STATUS_INVALID_HANDLE;
+    }
+
+    /* Children must keep their allocation domain live through OS completion.
+     * Refuse owner rundown before touching its operations or import registry. */
+    NTSTATUS domainStatus = CloseNativeDomain(context);
+    if (domainStatus != STATUS_SUCCESS)
+    {
+        return domainStatus;
     }
 
 #if defined(VIOGPU_NATIVE_CONTEXT)
@@ -9830,6 +10366,27 @@ _Use_decl_annotations_ NTSTATUS APIENTRY VioGpuWddmDestroyContext(CONST HANDLE h
 #endif
             return STATUS_GRAPHICS_ALLOCATION_BUSY;
         }
+    }
+
+    if (context->DomainOwner != NULL)
+    {
+        /* Cancellation drains software records without proving that the GPU
+         * has stopped touching owned allocations. A confirmed transport reset
+         * must retire that epoch before this child's owner reference drops. */
+        if (InterlockedCompareExchange(&context->UnconfirmedHostUse, 0, 0) != 0 &&
+            !adapter->IsNativeContextResetRetired(context->DomainResetGeneration))
+        {
+            adapter->RequestHardwareResetAtAnyIrql();
+            return STATUS_GRAPHICS_ALLOCATION_BUSY;
+        }
+        /* Child contexts cannot create native import records. Only the owner
+         * performs import cleanup, after its real host context is destroyed. */
+        VIOGPU_WDDM_DEVICE *device = context->Device;
+        DetachNativeDomain(context);
+        context->Signature = 0;
+        delete context;
+        DereferenceDevice(device);
+        return STATUS_SUCCESS;
     }
 
     if (context->Type == VioGpuWddmContextNative)
@@ -11914,7 +12471,7 @@ _Use_decl_annotations_ NTSTATUS APIENTRY VioGpuWddmRender(CONST HANDLE hContext,
         return STATUS_DEVICE_NOT_READY;
     }
     VIOGPU_NATIVE_CONTEXT_SNAPSHOT snapshot = {};
-    if (!VioGpuAdapter::AcquireNativeContextSnapshot(&context->NativeContext, &snapshot))
+    if (!VioGpuAdapter::AcquireNativeContextSnapshot(NativeRegistration(context), &snapshot))
     {
         ExReleaseRundownProtection(&context->Operations);
         return STATUS_DEVICE_NOT_READY;
@@ -11983,6 +12540,13 @@ _Use_decl_annotations_ NTSTATUS APIENTRY VioGpuWddmRender(CONST HANDLE hContext,
                                            patchSnapshot,
                                            render->PatchLocationListInSize,
                                            &nativeContext);
+            if (NT_SUCCESS(status) && context->DomainOwner != NULL &&
+                (command->Flags & VIOGPU_WDDM_RENDER_IMPORTED_REFERENCES) != 0)
+            {
+                /* Shared scheduler contexts currently accept owned BOs only.
+                 * Do not pin, prepare or publish imported-reference work. */
+                status = STATUS_NOT_SUPPORTED;
+            }
             if (NT_SUCCESS(status))
             {
                 renderFailureStage = 3;
@@ -13291,10 +13855,21 @@ static NTSTATUS ValidateMmioFlipPresent(CONST HANDLE hContext, DXGKARG_PRESENT *
                                               FlipSourceColorAcceptable(adapter, sourceOpen->Allocation);
         if (sourceOpen != NULL && sourceOpen->Signature == VIOGPU_WDDM_OPEN_ALLOCATION_SIGNATURE &&
             sourceOpen->Device == context->Device && sourceOpen->Allocation != NULL &&
-            IsOwnedAllocation(sourceOpen->Allocation, adapter) && IsScanoutPrimaryAllocation(sourceOpen->Allocation) &&
+            IsOwnedAllocation(sourceOpen->Allocation, adapter) && IsQualifiedScanoutPrimaryAllocation(sourceOpen->Allocation) &&
             sourceColorAcceptable)
         {
             status = STATUS_SUCCESS;
+            if (VioGpuNativeTimingEnabled())
+            {
+                VioGpuNativeTimingId id = {};
+                id.Buffer = reinterpret_cast<ULONG_PTR>(hContext);
+                id.Allocation = reinterpret_cast<ULONG_PTR>(sourceOpen->Allocation);
+                id.Adapter = reinterpret_cast<ULONG_PTR>(adapter);
+                id.Resource = sourceOpen->Allocation->ResourceId;
+                id.Generation = sourceOpen->Allocation->Resource2DResetGeneration;
+                id.Flags = present->Flags.Value;
+                VioGpuNativeTimingEmit(VioGpuTimingPresentSelected, id);
+            }
         }
         else
         {
@@ -13308,6 +13883,13 @@ static NTSTATUS ValidateMmioFlipPresent(CONST HANDLE hContext, DXGKARG_PRESENT *
 
 _Use_decl_annotations_ NTSTATUS APIENTRY VioGpuWddmPresent(CONST HANDLE hContext, DXGKARG_PRESENT *present)
 {
+    if (VioGpuNativeTimingEnabled())
+    {
+        VioGpuNativeTimingId id = {};
+        id.Buffer = reinterpret_cast<ULONG_PTR>(hContext);
+        id.Flags = present != NULL ? present->Flags.Value : 0;
+        VioGpuNativeTimingEmit(VioGpuTimingPresent, id);
+    }
     if (present != NULL && VioGpuIsMmioFlipPresent(present->Flags.Value, present->pDmaBuffer == NULL))
     {
         return ValidateMmioFlipPresent(hContext, present);
@@ -13330,10 +13912,52 @@ VOID RetireUnsubmittedDmaOwner(_In_ VioGpuDod *adapter, _In_ const DXGKARG_SUBMI
                    -1);
 }
 
+NTSTATUS SubmitNativeContextSwitch(_In_ VioGpuDod *adapter, _In_ const DXGKARG_SUBMITCOMMAND *submitCommand)
+{
+    if (adapter == NULL || submitCommand == NULL || KeGetCurrentIrql() != DISPATCH_LEVEL)
+    {
+        return STATUS_INVALID_PARAMETER;
+    }
+    const BOOLEAN valid = (submitCommand->Flags.Value == 0x40 || submitCommand->Flags.Value == 0x41) &&
+                          submitCommand->DmaBufferSegmentId == 0 && submitCommand->NodeOrdinal == 0 &&
+                          submitCommand->EngineOrdinal == 0 && submitCommand->SubmissionFenceId != 0 &&
+                          submitCommand->SubmissionFenceId <= MAXUINT &&
+                          submitCommand->DmaBufferSubmissionStartOffset == submitCommand->DmaBufferSubmissionEndOffset &&
+                          submitCommand->DmaBufferSubmissionEndOffset <= submitCommand->DmaBufferSize;
+    if (!valid || !adapter->AcquireNativeSubmissionOperation())
+    {
+        adapter->RecordNativeContextSwitch(FALSE);
+        adapter->RequestHardwareResetAtAnyIrql();
+        return STATUS_SUCCESS;
+    }
+
+    /* Windows requests a null context before moving or evicting the current
+     * context's resources. This zero-length system packet owns no Render,
+     * Present, or paging private data: neither parse nor retire that storage.
+     * Native commands identify their KGSL context explicitly and retain no
+     * implicit WDDM context after retirement. The ordered software fence is
+     * therefore the barrier: its DPC cannot complete ahead of older GPU work.
+     * Never notify completion synchronously under VidSch's SubmitCommand locks. */
+    const BOOLEAN queued = adapter->QueueNativeSoftwareSubmissionCompletion(submitCommand->SubmissionFenceId,
+                                                                             submitCommand->NodeOrdinal,
+                                                                             submitCommand->EngineOrdinal);
+    adapter->RecordNativeContextSwitch(queued);
+    if (!queued)
+    {
+        adapter->RequestHardwareResetAtAnyIrql();
+    }
+    adapter->ReleaseNativeSubmissionOperation();
+    return STATUS_SUCCESS;
+}
+
 _Use_decl_annotations_ NTSTATUS APIENTRY VioGpuWddmSubmitCommand(CONST HANDLE hAdapter,
                                                                  CONST DXGKARG_SUBMITCOMMAND *submitCommand)
 {
     VioGpuDod *adapter = reinterpret_cast<VioGpuDod *>(hAdapter);
+    if (submitCommand != NULL && submitCommand->Flags.ContextSwitch != 0)
+    {
+        return SubmitNativeContextSwitch(adapter, submitCommand);
+    }
     BOOLEAN pagingSubmission = submitCommand != NULL && submitCommand->Flags.Paging != 0;
     BOOLEAN ownerRangeValid = submitCommand != NULL && submitCommand->pDmaBufferPrivateData != NULL &&
                               submitCommand->DmaBufferSubmissionStartOffset <= submitCommand->DmaBufferSubmissionEndOffset &&
@@ -13735,8 +14359,12 @@ _Use_decl_annotations_ NTSTATUS APIENTRY VioGpuWddmSubmitCommand(CONST HANDLE hA
     BOOLEAN umdFenceRecorded = FALSE;
     BOOLEAN workReference = FALSE;
     BOOLEAN engineQueued = FALSE;
+    /* Stages 100-106 identify SubmitCommand failures, separately from Render's
+     * existing stages. Detail retains the complete scheduler flag word. */
+    DWORD renderSubmitFailureStage = 100;
     if (NT_SUCCESS(status))
     {
+        renderSubmitFailureStage = 101;
         status = ResolveSubmissionPrivateData(submitCommand->pDmaBufferPrivateData,
                                               submitCommand->DmaBufferPrivateDataSize,
                                               privateStart,
@@ -13747,6 +14375,7 @@ _Use_decl_annotations_ NTSTATUS APIENTRY VioGpuWddmSubmitCommand(CONST HANDLE hA
     }
     if (NT_SUCCESS(status))
     {
+        renderSubmitFailureStage = 102;
         UINT dmaLength = submitCommand->DmaBufferSubmissionEndOffset - submitCommand->DmaBufferSubmissionStartOffset;
         LONG state = InterlockedCompareExchange(&submission->State, 0, 0);
         BOOLEAN patched = state == VioGpuWddmSubmissionPatched && submission->PatchApplied &&
@@ -13765,16 +14394,17 @@ _Use_decl_annotations_ NTSTATUS APIENTRY VioGpuWddmSubmitCommand(CONST HANDLE hA
                         InterlockedCompareExchange(&submission->CancelRequested, 0, 0) == 0;
         if (!exact)
         {
+            RecordRenderSubmitContractFailure(adapter, submitCommand, submission, state,
+                                               patched, promoteRenderPrepatch, privateLength, dmaLength);
             status = STATUS_INVALID_PARAMETER;
         }
     }
 
     if (NT_SUCCESS(status))
     {
+        renderSubmitFailureStage = 103;
         LONG expectedState = promoteRenderPrepatch ? VioGpuWddmSubmissionPrepared : VioGpuWddmSubmissionPatched;
-        submitClaimed = InterlockedCompareExchange(&submission->State,
-                                                   VioGpuWddmSubmissionSubmitClaimed,
-                                                   expectedState) == expectedState;
+        submitClaimed = ClaimNativeSubmittedWriterImports(submission, expectedState);
         if (!submitClaimed)
         {
             status = STATUS_DEVICE_NOT_READY;
@@ -13788,6 +14418,7 @@ _Use_decl_annotations_ NTSTATUS APIENTRY VioGpuWddmSubmitCommand(CONST HANDLE hA
     }
     if (NT_SUCCESS(status))
     {
+        renderSubmitFailureStage = 104;
         umdFenceRecorded = RecordContextUmdFence(submission->Context, submission->UmdFenceId);
         workReference = umdFenceRecorded && AcquireRenderWorkReference(submission);
         if (!umdFenceRecorded || !workReference || InterlockedCompareExchange(&submission->CancelRequested, 0, 0) != 0)
@@ -13798,6 +14429,7 @@ _Use_decl_annotations_ NTSTATUS APIENTRY VioGpuWddmSubmitCommand(CONST HANDLE hA
 
     if (NT_SUCCESS(status))
     {
+        renderSubmitFailureStage = 105;
         engineQueued = InterlockedCompareExchange(&submission->State,
                                                   VioGpuWddmSubmissionEngineQueued,
                                                   VioGpuWddmSubmissionSubmitClaimed) ==
@@ -13814,13 +14446,19 @@ _Use_decl_annotations_ NTSTATUS APIENTRY VioGpuWddmSubmitCommand(CONST HANDLE hA
             status = STATUS_DEVICE_NOT_READY;
         }
     }
-    if (NT_SUCCESS(status) && adapter->QueueNativePassiveWork(&submission->Work, submitCommand->SubmissionFenceId))
+    if (NT_SUCCESS(status))
     {
-        DereferenceRenderSubmission(submission);
-        adapter->ReleaseNativeSubmissionOperation();
-        return STATUS_SUCCESS;
+        renderSubmitFailureStage = 106;
+        if (adapter->QueueNativePassiveWork(&submission->Work, submitCommand->SubmissionFenceId))
+        {
+            DereferenceRenderSubmission(submission);
+            adapter->ReleaseNativeSubmissionOperation();
+            return STATUS_SUCCESS;
+        }
+        status = STATUS_DEVICE_NOT_READY;
     }
 
+    adapter->RecordNativeRenderFailure(renderSubmitFailureStage, status, submitCommand->Flags.Value);
     if (umdFenceRecorded && submission != NULL && submission->Context != NULL)
     {
         InvalidateContextUmdFenceTracker(submission->Context);
@@ -14325,7 +14963,7 @@ VioGpuWddmGetMultiPlaneOverlayCaps(CONST HANDLE hAdapter, DXGKARG_GETMULTIPLANEO
 /* DIRQL half of an MMIO flip (FlipOnVSyncMmIo). Queue the requested primary
  * without reporting it as scanned out until the worker has Host acceptance.
  * A newer flip replaces an unbound one, as a flip-pending register would. */
-static NTSTATUS QueueMmioFlip(_In_ VioGpuDod *adapter, _In_ CONST DXGKARG_SETVIDPNSOURCEADDRESS *setVidPnSourceAddress)
+__declspec(noinline) static NTSTATUS QueueMmioFlip(_In_ VioGpuDod *adapter, _In_ CONST DXGKARG_SETVIDPNSOURCEADDRESS *setVidPnSourceAddress)
 {
     const VIOGPU_WDDM_ALLOCATION *allocation = reinterpret_cast<const VIOGPU_WDDM_ALLOCATION *>(setVidPnSourceAddress->hAllocation);
     VioGpuFlipTarget target = {};
@@ -14338,7 +14976,7 @@ static NTSTATUS QueueMmioFlip(_In_ VioGpuDod *adapter, _In_ CONST DXGKARG_SETVID
     {
         target.OwnedByAdapter = allocation->Signature == VIOGPU_WDDM_ALLOCATION_SIGNATURE &&
                                 allocation->Adapter == adapter;
-        target.ScanoutPrimary = target.OwnedByAdapter && IsScanoutPrimaryAllocation(allocation);
+        target.ScanoutPrimary = target.OwnedByAdapter && IsQualifiedScanoutPrimaryAllocation(allocation);
         target.PlacementValid = target.OwnedByAdapter && allocation->PlacementValid;
         target.PlacementOffset = allocation->PlacementOffset;
 #if (DXGKDDI_INTERFACE_VERSION >= DXGKDDI_INTERFACE_VERSION_WDDM2_3)
@@ -14364,6 +15002,16 @@ static NTSTATUS QueueMmioFlip(_In_ VioGpuDod *adapter, _In_ CONST DXGKARG_SETVID
      * until the Host accepts it. */
     adapter->ClearColorPresentCompletion();
 #endif
+    if (VioGpuNativeTimingEnabled())
+    {
+        VioGpuNativeTimingId id = {};
+        id.Allocation = reinterpret_cast<ULONG_PTR>(allocation);
+        id.Adapter = reinterpret_cast<ULONG_PTR>(adapter);
+        id.Resource = allocation != NULL ? allocation->ResourceId : 0;
+        id.Generation = allocation != NULL ? allocation->Resource2DResetGeneration : 0;
+        id.Flags = setVidPnSourceAddress->Flags.Value;
+        VioGpuNativeTimingEmit(VioGpuTimingFlipSelected, id);
+    }
     adapter->PublishPendingFlip(setVidPnSourceAddress->hAllocation);
     if (allocation != NULL && allocation->HostSurface)
     {
@@ -14425,7 +15073,9 @@ static BOOLEAN TagHighPrecisionPrimaryColor(_In_ VioGpuDod *adapter, _In_ VIOGPU
 static NTSTATUS BindStandardPrimaryScanout(_In_ VioGpuDod *adapter,
                                            _In_ VIOGPU_WDDM_ALLOCATION *allocation,
                                            _In_ LONGLONG primaryAddress,
-                                           _In_ BOOLEAN modeChange)
+                                           _In_ BOOLEAN modeChange,
+                                           _Inout_opt_ VIOGPU_MMIO_FLIP_DIAGNOSTIC *diagnostic = NULL,
+                                           _Inout_opt_ VIOGPU_MMIO_FLIP_DIAGNOSTIC *failureDiagnostic = NULL)
 {
     UINT previousResourceId = 0;
     if (allocation == NULL || allocation->Signature != VIOGPU_WDDM_ALLOCATION_SIGNATURE ||
@@ -14435,7 +15085,9 @@ static NTSTATUS BindStandardPrimaryScanout(_In_ VioGpuDod *adapter,
     }
     if (allocation->HostSurface)
     {
-        return PresentResidentHostSurface(adapter, allocation, static_cast<ULONGLONG>(primaryAddress), modeChange);
+        if (modeChange && adapter->SupportsNativeBlt())
+            return PublishResidentNativeBltScanout(adapter, allocation, static_cast<ULONGLONG>(primaryAddress));
+        return PresentResidentHostSurface(adapter, allocation, static_cast<ULONGLONG>(primaryAddress), modeChange, diagnostic, failureDiagnostic);
     }
     if (!adapter->NativeScanoutBindingCurrent(NULL)) return STATUS_DEVICE_NOT_READY;
 #if (DXGKDDI_INTERFACE_VERSION >= DXGKDDI_INTERFACE_VERSION_WDDM2_3)
@@ -14630,6 +15282,14 @@ _Use_decl_annotations_ NTSTATUS APIENTRY
 VioGpuWddmSetVidPnSourceAddress(CONST HANDLE hAdapter, CONST DXGKARG_SETVIDPNSOURCEADDRESS *setVidPnSourceAddress)
 {
     VioGpuDod *adapter = reinterpret_cast<VioGpuDod *>(hAdapter);
+    if (VioGpuNativeTimingEnabled())
+    {
+        VioGpuNativeTimingId id = {};
+        id.Adapter = reinterpret_cast<ULONG_PTR>(adapter);
+        id.Allocation = setVidPnSourceAddress != NULL ? reinterpret_cast<ULONG_PTR>(setVidPnSourceAddress->hAllocation) : 0;
+        id.Flags = setVidPnSourceAddress != NULL ? setVidPnSourceAddress->Flags.Value : 0;
+        VioGpuNativeTimingEmit(VioGpuTimingFlip, id);
+    }
 #if defined(VIOGPU_NATIVE_CONTEXT)
     if (adapter != NULL)
     {
@@ -14697,6 +15357,44 @@ VioGpuWddmSetVidPnSourceAddress(CONST HANDLE hAdapter, CONST DXGKARG_SETVIDPNSOU
     return status;
 }
 
+/* Finalize failure metadata without overwriting terminal access/dispatch.
+ * A failure outside a pinned share has an explicitly unavailable access sample.
+ * This function adds no wait and never dereferences an observed token. */
+static VOID FinalizeNativeFlipFailureDiagnostic(VioGpuDod *adapter,
+                                                const VIOGPU_MMIO_FLIP_DIAGNOSTIC *sample,
+                                                VIOGPU_MMIO_FLIP_DIAGNOSTIC *failureDiagnostic)
+{
+    if (failureDiagnostic->Schema != 2)
+    {
+        RtlZeroMemory(failureDiagnostic, sizeof(*failureDiagnostic));
+        failureDiagnostic->Schema = 2;
+        failureDiagnostic->Bytes = sizeof(*failureDiagnostic);
+        failureDiagnostic->Blocked = MAXULONG;
+        failureDiagnostic->ResourceId = sample->ResourceId;
+        failureDiagnostic->ResetGeneration = sample->ResetGeneration;
+        adapter->CaptureNativeMmioFlipDispatch(failureDiagnostic);
+    }
+    failureDiagnostic->Branch = sample->Branch;
+    failureDiagnostic->FlipQpc = sample->FlipQpc;
+    failureDiagnostic->ApplyQpc = sample->ApplyQpc;
+    failureDiagnostic->EndQpc = sample->EndQpc;
+    failureDiagnostic->Frequency = sample->Frequency;
+    failureDiagnostic->FenceEpoch = sample->FenceEpoch;
+    failureDiagnostic->HardwareState = sample->HardwareState;
+    failureDiagnostic->Status = sample->Status;
+    failureDiagnostic->PickupUsec = sample->PickupUsec;
+    failureDiagnostic->TotalUsec = sample->TotalUsec;
+    failureDiagnostic->AccessUsec = sample->AccessUsec;
+    failureDiagnostic->IdleUsec = sample->IdleUsec;
+    failureDiagnostic->ScanoutUsec = sample->ScanoutUsec;
+    failureDiagnostic->AcceptUsec = sample->AcceptUsec;
+    failureDiagnostic->Phase = sample->Phase;
+    failureDiagnostic->AccessWaitStatus = sample->AccessWaitStatus;
+    failureDiagnostic->IdleWaitStatus = sample->IdleWaitStatus;
+    failureDiagnostic->AcceptWaitStatus = sample->AcceptWaitStatus;
+    failureDiagnostic->AccessLoops = sample->AccessLoops;
+}
+
 /* PASSIVE_LEVEL half of an MMIO flip. A subsequent vsync reports the address
  * only after the Host has accepted the bind. */
 VOID VioGpuWddmApplyPendingFlip(_In_ VioGpuDod *adapter)
@@ -14718,11 +15416,34 @@ VOID VioGpuWddmApplyPendingFlip(_In_ VioGpuDod *adapter)
     const LONGLONG flipTicks = adapter->PendingFlipTicks();
     if (allocation != NULL)
     {
+        if (VioGpuNativeTimingEnabled())
+        {
+            VioGpuNativeTimingId id = {};
+            id.Allocation = reinterpret_cast<ULONG_PTR>(allocation);
+            id.Adapter = reinterpret_cast<ULONG_PTR>(adapter);
+            id.Resource = allocation->ResourceId;
+            id.Generation = allocation->Resource2DResetGeneration;
+            VioGpuNativeTimingEmit(VioGpuTimingFlipPickup, id);
+        }
+        VIOGPU_MMIO_FLIP_DIAGNOSTIC sample = {};
+        VIOGPU_MMIO_FLIP_DIAGNOSTIC failureSample = {};
+        auto diagnostic = adapter->NeedNativeMmioFlipDiagnostic() ? &sample : NULL;
+        if (diagnostic != NULL)
+        {
+            sample.Schema = 1;
+            sample.Bytes = sizeof(sample);
+            sample.FlipQpc = flipTicks;
+            sample.ApplyQpc = applyStart;
+            sample.Frequency = frequency.QuadPart;
+            sample.ResourceId = allocation->ResourceId;
+            sample.ResetGeneration = allocation->Resource2DResetGeneration;
+            sample.Branch = allocation->HostSurface ? 1U : 2U;
+        }
         const ULONGLONG address = allocation->PlacementOffset;
         const ULONG epoch = adapter->QueryNativeFenceEpoch();
         NTSTATUS status = adapter->IsHardwareResetRequested()
                               ? STATUS_DEVICE_NOT_READY
-                              : BindStandardPrimaryScanout(adapter, allocation, static_cast<LONGLONG>(address), FALSE);
+                              : BindStandardPrimaryScanout(adapter, allocation, static_cast<LONGLONG>(address), FALSE, diagnostic, diagnostic != NULL ? &failureSample : NULL);
         if (status == STATUS_SUCCESS)
         {
             if (adapter->IsHardwareResetRequested() || adapter->QueryNativeFenceEpoch() != epoch)
@@ -14733,8 +15454,8 @@ VOID VioGpuWddmApplyPendingFlip(_In_ VioGpuDod *adapter)
         adapter->CountDisplayEvent(status == STATUS_SUCCESS ? VioGpuDisplayMmioFlipApplied
                                                             : VioGpuDisplayMmioFlipApplyFailures);
         const LONG pickupUsec = FlipTicksToUsec(applyStart - flipTicks, frequency.QuadPart);
-        const LONG totalUsec = FlipTicksToUsec(KeQueryPerformanceCounter(NULL).QuadPart - flipTicks,
-                                               frequency.QuadPart);
+        const LONGLONG totalTicks = KeQueryPerformanceCounter(NULL).QuadPart;
+        const LONG totalUsec = FlipTicksToUsec(totalTicks - flipTicks, frequency.QuadPart);
         if (pickupUsec > 2000)
             adapter->CountDisplayEvent(VioGpuFlipPickupOver2ms);
         adapter->RecordDisplayMaximum(VioGpuFlipLatencyMaxUsec, totalUsec);
@@ -14753,6 +15474,20 @@ VOID VioGpuWddmApplyPendingFlip(_In_ VioGpuDod *adapter)
         if (totalUsec > 6000)
             adapter->CountDisplayEvent(VioGpuFlipLatencyOver6ms);
         adapter->RecordDisplayValue(VioGpuDisplayMmioFlipLastApplyStatus, static_cast<LONG>(status));
+        if (diagnostic != NULL)
+        {
+            sample.Status = static_cast<ULONG>(status);
+            sample.FenceEpoch = epoch;
+            sample.HardwareState = adapter->ReadHardwareResetState();
+            sample.PickupUsec = pickupUsec;
+            sample.TotalUsec = totalUsec;
+            sample.EndQpc = totalTicks;
+            if (sample.DispatchQpc == 0 && (totalUsec >= 2000 || status != STATUS_SUCCESS))
+                adapter->CaptureNativeMmioFlipDispatch(&sample);
+            if (status != STATUS_SUCCESS)
+                FinalizeNativeFlipFailureDiagnostic(adapter, &sample, &failureSample);
+            adapter->LatchNativeMmioFlipDiagnostic(&sample, status != STATUS_SUCCESS ? &failureSample : NULL);
+        }
     }
     adapter->ReleaseFlipApply();
 }

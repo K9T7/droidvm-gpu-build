@@ -538,6 +538,99 @@ static_assert(VIOGPU_NATIVE_PIPELINE_WINDOW >= 1 && VIOGPU_NATIVE_PIPELINE_WINDO
 
 /* Protected by m_NativePassiveLock. HostPending includes the virtqueue backlog;
  * retire duration includes binding validation and is not GPU execution time. */
+/* Kernel-private diagnostic record; no escape/host/UMD structure changes.
+ * Tokens are opaque identities only, never referenced after their owner's lock.
+ * Valid is committed only after the immutable payload is complete. */
+struct VIOGPU_MMIO_FLIP_DIAGNOSTIC
+{
+    /* Schema1: original threshold/fallback sample. Schema2: FirstFailure
+     * terminal observation, or AccessQpc0 when no terminal share was available.
+     * FirstSlow remains Schema1. Layout and reserved slots are unchanged. */
+    ULONG Schema, Bytes, Valid, Branch;
+    ULONGLONG FlipQpc, ApplyQpc, EndQpc, Frequency;
+    ULONGLONG AccessQpc, DispatchQpc, ShareToken, ShareKey, ResetGeneration;
+    ULONGLONG Sequence, ReleasedSequence, AccessChangeSequence;
+    ULONGLONG ActiveWorkToken, ActiveWorkRoutineToken, ActiveWorkContextToken;
+    ULONG ResourceId, FenceEpoch, HardwareState, Status;
+    ULONG PickupUsec, TotalUsec, AccessUsec, IdleUsec, ScanoutUsec, AcceptUsec;
+    ULONG Phase, Blocked, AccessFlags, Readers, PendingWriters, PendingUsers;
+    ULONG AccessWaitStatus, IdleWaitStatus, AcceptWaitStatus, AccessLoops;
+    ULONG ActiveWorkState, ActiveWorkFenceId;
+    /* Reserved offsets: MAXULONG means not collected, never a flag value. */
+    ULONG ReservedDisplayReleaseWait, ReservedPipelineEligible;
+    ULONG DispatcherQueued, DispatcherRunning, DispatcherClosing, DispatcherPending, DispatcherHostPending;
+    ULONG AccessSamplePhase;
+};
+static_assert(sizeof(VIOGPU_MMIO_FLIP_DIAGNOSTIC) == 256, "private flip diagnostic size");
+
+/* Bounded pending Render owner provenance. This separate schema leaves the
+ * 256-byte MMIO flip records above unchanged. */
+#define VIOGPU_NATIVE_PENDING_OWNER_LIMIT 4
+enum VIOGPU_NATIVE_PENDING_OWNER_STAGE : ULONG
+{
+    VioGpuNativePendingOwnerUnknown = 0,
+    VioGpuNativePendingOwnerRenderPrepared = 1,
+    VioGpuNativePendingOwnerWaitingForAccess = 2,
+    VioGpuNativePendingOwnerAdmitted = 3,
+    VioGpuNativePendingOwnerWorkQueued = 4,
+    VioGpuNativePendingOwnerWorkWorkerOwned = 5,
+    VioGpuNativePendingOwnerWorkHostPending = 6,
+    VioGpuNativePendingOwnerQuarantined = 7,
+};
+struct VIOGPU_NATIVE_PENDING_OWNER
+{
+    ULONGLONG SubmissionToken;
+    ULONGLONG ContextToken;
+    ULONGLONG ResetGeneration;
+    ULONGLONG WorkQpc;
+    ULONG ContextId;
+    LONG Generation;
+    ULONG UmdFenceId;
+    ULONG ImportSlot;
+    LONG SubmissionState;
+    LONG CancelRequested;
+    ULONG ImportWaiting;
+    ULONG ImportsAdmitted;
+    ULONG Stage;
+    ULONG ValidMask; /* 1 identity, 2 interlocked state, 4 access flags, 8 work */
+    ULONG WorkState;
+    ULONG WorkFenceId;
+    ULONG WorkRetired;
+    ULONG DisplayReleaseWait;
+    ULONG PipelineEligible;
+};
+struct VIOGPU_NATIVE_PENDING_OWNER_DIAGNOSTIC
+{
+    ULONG Schema;
+    ULONG Bytes;
+    ULONG Valid;
+    ULONG Flags; /* bit 0: observations across access/passive/interlocked domains */
+    ULONGLONG CaptureQpc;
+    ULONGLONG ShareToken;
+    ULONGLONG ShareKey;
+    ULONGLONG SurfaceResetGeneration;
+    ULONGLONG FlipQpc;
+    ULONGLONG ApplyQpc;
+    ULONGLONG TerminalAccessQpc;
+    ULONG ResourceId;
+    LONG PendingUsers;
+    LONG PendingWriters;
+    ULONG CapturedWriters;
+    ULONG Truncated;
+    ULONG LockDomainMask; /* 1 access; 2 at least one passive work sample */
+    ULONG Branch;
+    ULONG Phase;
+    ULONG AccessLoops;
+    ULONG AccessWaitStatus;
+    ULONG IdleWaitStatus;
+    ULONG AcceptWaitStatus;
+    ULONG Reserved[2];
+    VIOGPU_NATIVE_PENDING_OWNER Owners[VIOGPU_NATIVE_PENDING_OWNER_LIMIT];
+};
+static_assert(sizeof(VIOGPU_NATIVE_PENDING_OWNER) == 96, "pending owner size");
+static_assert(sizeof(VIOGPU_NATIVE_PENDING_OWNER_DIAGNOSTIC) == 512,
+              "bounded pending owner diagnostic size");
+
 struct VIOGPU_NATIVE_SUBMIT_PERF
 {
     ULONGLONG Accepted;
@@ -943,6 +1036,10 @@ class VioGpuAdapter : IVioGpuPCI
     {
         return m_CtrlQueue.GetFirstSynchronousAdmission(diagnostic);
     }
+    BOOLEAN GetFirstQueueFailure(_Out_ VIOGPU_QUEUE_FAILURE_DIAGNOSTIC *diagnostic)
+    {
+        return m_CtrlQueue.GetFirstQueueFailure(diagnostic);
+    }
     /* Per-channel epoch state for the driver key.  The pre-existing
      * NativeSynchronous* triple is written by RecordNativeSynchronousPoisonDiagnostic
      * and now describes the adapter channel; these are named explicitly so no
@@ -1049,6 +1146,7 @@ class VioGpuAdapter : IVioGpuPCI
      * then draws into that memory, so the binding has to be republished on the
      * display's cadence for anything to reach the host. */
     VOID RequestScanoutRefresh(void);
+    VOID ResumeDeferredScanoutRefresh(void);
     __declspec(code_seg(".text")) VOID RequestNativeAhbRefreshWork(void)
     {
         if (InterlockedExchange(&m_NativeAhbRefreshRequested, 1) == 0)
@@ -1178,6 +1276,17 @@ class VioGpuAdapter : IVioGpuPCI
     }
     __declspec(code_seg(".text")) BOOLEAN SupportsNativeAhbPaging() const;
     __declspec(code_seg(".text")) BOOLEAN SupportsNativeScanoutGeometry() const;
+    __declspec(code_seg(".text")) BOOLEAN SupportsNativeBlt() const;
+    __declspec(code_seg(".text")) BOOLEAN NativeBltResetCurrent(ULONGLONG localReset)
+    {
+        return localReset != 0 && localReset == static_cast<ULONGLONG>(
+            InterlockedCompareExchange64(&m_NativeContextResetGeneration, 0, 0));
+    }
+    VIOGPU_HOST_CONTEXT_RESULT QueryNativeBlt(UINT resourceId, ULONGLONG localReset, ULONGLONG cookie,
+                                             VIOGPU_NATIVE_BLT_IDENTITY *identity);
+    VIOGPU_HOST_CONTEXT_RESULT CopyNativeBlt(const VIOGPU_NATIVE_BLT_COMMAND *command,
+        const VIOGPU_NATIVE_BLT_REGION *regions, ULONGLONG localReset,
+        VIOGPU_NATIVE_BLT_RESPONSE *completed, UINT *rejectionType);
     BOOLEAN QueryNativeScanoutState(VIOGPU_SCANOUT_GEOMETRY *geometry,
                                     VIOGPU_SCANOUT_PROFILE *profile, ULONGLONG *localReset);
     BOOLEAN ReserveNativeScanoutMode(VIOGPU_NATIVE_SCANOUT_MODE *mode);
@@ -1459,6 +1568,13 @@ class VioGpuAdapter : IVioGpuPCI
     HANDLE m_ResolutionEventHandle;
 };
 
+struct VIOGPU_NATIVE_BLT_SCANOUT
+{
+    VIOGPU_NATIVE_BLT_ENDPOINT Endpoint;
+    ULONGLONG HostReset, LocalReset, Epoch, Revision;
+    BOOLEAN Valid, RefreshRequested;
+};
+
 class VioGpuDod
 {
   private:
@@ -1486,6 +1602,10 @@ class VioGpuDod
     volatile LONG m_HardwareResetFirstCallerRva;
     volatile LONG m_ResetRequestPublication;
     VIOGPU_RESET_REQUEST_DIAGNOSTIC m_FirstResetRequest;
+    volatile LONG m_MmioFlipSlowPublication, m_MmioFlipFailurePublication;
+    VIOGPU_MMIO_FLIP_DIAGNOSTIC m_FirstMmioFlipSlow, m_FirstMmioFlipFailure;
+    volatile LONG m_MmioFlipPendingOwnerPublication;
+    VIOGPU_NATIVE_PENDING_OWNER_DIAGNOSTIC m_FirstMmioFlipPendingOwners;
     volatile LONG m_2DDestroyPublication;
     VIOGPU_2D_DESTROY_DIAGNOSTIC m_First2DDestroyFailure;
     volatile LONG m_NativeContextFailFirstCallerRva;
@@ -1605,6 +1725,15 @@ class VioGpuDod
     /* Wakes the display worker as soon as a HostSurface flip is published. */
     KDPC m_FlipKickDpc;
     KMUTEX m_FlipApplyMutex;
+    // Short host publication transaction only. Never hold across allocation
+    // lifecycle acquisition, producer waits or native dispatcher completion.
+    // Order: allocation/access lease -> publication -> scanout -> control queue.
+    KMUTEX m_NativePublicationMutex;
+    KSPIN_LOCK m_NativeBltScanoutLock;
+    VIOGPU_NATIVE_BLT_SCANOUT m_NativeBltScanout;
+    volatile LONG64 m_NativeBltInvalidationEpoch;
+    volatile LONG64 m_NativeBltRefreshRetryEpoch;
+    volatile LONG64 m_NativeBltRefreshRetryDue;
     KSPIN_LOCK m_NativeFenceLock;
     volatile LONG m_NativeFenceEpoch;
     volatile LONG m_NativeFenceResetFloor;
@@ -1621,6 +1750,9 @@ class VioGpuDod
     LIST_ENTRY m_NativePassiveHostPending;
     UINT m_NativePassivePendingCount;
     UINT m_NativePassiveHostPendingCount;
+    /* Actual host paging transfers only; never includes reader-release waits.
+     * Owned by paging workers across all chunks, independently of HW rundown. */
+    volatile LONG m_NativeAhbPagingTransfers;
     BOOLEAN m_NativePassiveWorkerRunning;
     VIOGPU_NATIVE_SUBMIT_PERF m_NativeSubmitPerf;
     ULONGLONG m_NativeSubmitPerfReported;
@@ -1821,6 +1953,11 @@ class VioGpuDod
     // context ID and resource ID. Publication state 2 means all fields ready.
     volatile LONG m_NativeRenderFailure[6];
     volatile LONG m_NativeRenderFailureRecorded;
+    volatile LONG m_NativeRenderSubmitContract[26];
+    volatile LONG m_NativeRenderSubmitContractRecorded;
+    KMUTEX m_NativeRenderSubmitPublishMutex;
+    volatile LONG m_NativeContextSwitchQueued;
+    volatile LONG m_NativeContextSwitchRejected;
     // Keep DISPATCH_LEVEL spinlock regions out of their pageable callers,
     // including optimized builds that would otherwise inline these routines.
     __declspec(noinline) __declspec(code_seg(".text")) NTSTATUS ArmCrtcVsyncTimer(void);
@@ -1843,7 +1980,35 @@ class VioGpuDod
     VOID CancelFlipKick(void);
     // PASSIVE_LEVEL. Take returns the published primary with the mutex held.
     VOID AcquireFlipApply(void);
+    BOOLEAN TryAcquireFlipApply(void);
     VOID ReleaseFlipApply(void);
+    class FlipApplyTryScope
+    {
+        VioGpuDod *m_Owner;
+        BOOLEAN m_Acquired;
+      public:
+        FlipApplyTryScope(VioGpuDod *owner, BOOLEAN required)
+            : m_Owner(required ? owner : NULL), m_Acquired(!required || (owner != NULL && owner->TryAcquireFlipApply())) {}
+        ~FlipApplyTryScope() { if (m_Owner != NULL && m_Acquired) m_Owner->ReleaseFlipApply(); }
+        BOOLEAN Acquired() const { return m_Acquired; }
+        FlipApplyTryScope(const FlipApplyTryScope &) = delete;
+        FlipApplyTryScope &operator=(const FlipApplyTryScope &) = delete;
+    };
+    VOID AcquireNativePublication(void);
+    VOID ReleaseNativePublication(void);
+    class NativePublicationScope
+    {
+        VioGpuDod *m_Owner;
+      public:
+        NativePublicationScope(VioGpuDod *owner, BOOLEAN required)
+            : m_Owner(required ? owner : NULL)
+        {
+            if (m_Owner != NULL) m_Owner->AcquireNativePublication();
+        }
+        ~NativePublicationScope() { if (m_Owner != NULL) m_Owner->ReleaseNativePublication(); }
+        NativePublicationScope(const NativePublicationScope &) = delete;
+        NativePublicationScope &operator=(const NativePublicationScope &) = delete;
+    };
     PVOID TakePendingFlip(void);
     LONG64 PendingFlipTicks(void)
     {
@@ -2095,9 +2260,27 @@ class VioGpuDod
                                     BOOLEAN present, VIOGPU_NATIVE_AHB_COMPLETION completion, PVOID context, BOOLEAN refresh = FALSE,
                                     const VIOGPU_SCANOUT_GEOMETRY *geometry = NULL);
     __declspec(code_seg(".text")) VOID RequestNativeAhbRefreshWork(void);
+    VOID BeginNativeAhbPagingTransfer(void);
+    VOID EndNativeAhbPagingTransfer(void);
+    BOOLEAN HasNativeAhbPagingTransfers(void)
+    {
+        return InterlockedCompareExchange(&m_NativeAhbPagingTransfers, 0, 0) != 0;
+    }
     VOID PollControlQueue(void);
     BOOLEAN SupportsNativeAhbPaging() const;
     BOOLEAN SupportsNativeScanoutGeometry() const;
+    BOOLEAN SupportsNativeBlt() const;
+    __declspec(code_seg(".text")) ULONGLONG QueryNativeBltInvalidationEpoch();
+    __declspec(code_seg(".text")) VOID InvalidateNativeBltAtAnyIrql();
+    __declspec(code_seg(".text")) VOID ForgetNativeBltScanout(UINT resourceId = 0, ULONGLONG localReset = 0);
+    __declspec(code_seg(".text")) BOOLEAN HasNativeBltRefreshRetry();
+    __declspec(code_seg(".text")) LONGLONG NativeBltRefreshWait();
+    BOOLEAN RefreshNativeBltScanout(BOOLEAN requested);
+    VIOGPU_HOST_CONTEXT_RESULT QueryNativeBlt(UINT resourceId, ULONGLONG localReset, ULONGLONG cookie,
+                                             VIOGPU_NATIVE_BLT_IDENTITY *identity);
+    VIOGPU_HOST_CONTEXT_RESULT CopyNativeBlt(const VIOGPU_NATIVE_BLT_COMMAND *command,
+        const VIOGPU_NATIVE_BLT_REGION *regions, ULONGLONG localReset,
+        VIOGPU_NATIVE_BLT_RESPONSE *completed, UINT *rejectionType);
     BOOLEAN QueryNativeScanoutState(VIOGPU_SCANOUT_GEOMETRY *geometry,
                                     VIOGPU_SCANOUT_PROFILE *profile, ULONGLONG *localReset);
     BOOLEAN NativeScanoutBindingCurrent(const VIOGPU_SCANOUT_BINDING *binding);
@@ -2145,6 +2328,8 @@ class VioGpuDod
                                                                             _Out_opt_ ULONGLONG *resetGeneration,
                                                                             _Out_opt_ LUID *adapterLuid = NULL);
     _IRQL_requires_max_(PASSIVE_LEVEL) VOID SetNativeAdapterLuid(_In_opt_ const LUID *adapterLuid);
+    _IRQL_requires_max_(PASSIVE_LEVEL) BOOLEAN QueryNativeSurfaceCapabilities(
+        _Out_ ULONGLONG *resetGeneration, _Out_ UINT *capabilities);
     NTSTATUS CreateNativeContext(_Inout_ VIOGPU_NATIVE_CONTEXT_REGISTRATION *context,
                                  _In_ ULONGLONG expectedResetGeneration);
     NTSTATUS DestroyNativeContext(_Inout_ VIOGPU_NATIVE_CONTEXT_REGISTRATION *context, _Out_ BOOLEAN *released);
@@ -2703,6 +2888,39 @@ class VioGpuDod
     {
         return static_cast<DWORD>(InterlockedCompareExchange(&m_NativeApertureFailureStage, 0, 0));
     }
+    VOID RecordNativeContextSwitch(BOOLEAN queued)
+    {
+        InterlockedIncrement(queued ? &m_NativeContextSwitchQueued : &m_NativeContextSwitchRejected);
+    }
+    NTSTATUS PublishNativeRenderSubmitContractSnapshot(HANDLE deviceKey);
+    VOID RecordNativeRenderSubmitContract(_In_reads_(count) const DWORD *values, UINT count)
+    {
+        if (values == NULL || count != ARRAYSIZE(m_NativeRenderSubmitContract) ||
+            InterlockedCompareExchange(&m_NativeRenderSubmitContractRecorded, 1, 0) != 0)
+        {
+            return;
+        }
+        for (UINT field = 0; field < count; ++field)
+        {
+            InterlockedExchange(&m_NativeRenderSubmitContract[field], static_cast<LONG>(values[field]));
+        }
+        InterlockedExchange(&m_NativeRenderSubmitContractRecorded, 2);
+    }
+    BOOLEAN ReadNativeRenderSubmitContract(_Out_writes_(count) DWORD *values, UINT count)
+    {
+        if (values == NULL || count != ARRAYSIZE(m_NativeRenderSubmitContract))
+        {
+            return FALSE;
+        }
+        const BOOLEAN published = InterlockedCompareExchange(&m_NativeRenderSubmitContractRecorded, 0, 0) == 2;
+        for (UINT field = 0; field < count; ++field)
+        {
+            values[field] = published
+                                ? static_cast<DWORD>(InterlockedCompareExchange(&m_NativeRenderSubmitContract[field], 0, 0))
+                                : 0;
+        }
+        return published;
+    }
     VOID RecordNativeRenderFailure(DWORD stage,
                                    NTSTATUS status,
                                    DWORD detail = 0,
@@ -2799,6 +3017,20 @@ class VioGpuDod
     // Release dispatch ownership but retain the Render/VBUFFER terminal owner.
     VOID ReleaseNativePassiveDispatch(_Inout_ VIOGPU_NATIVE_PASSIVE_WORK *work);
     BOOLEAN TryResumeNativePassiveDispatch(_Inout_ VIOGPU_NATIVE_PASSIVE_WORK *work);
+    __declspec(noinline) __declspec(code_seg(".text"))
+    VOID CaptureNativeMmioFlipDispatch(_Inout_ VIOGPU_MMIO_FLIP_DIAGNOSTIC *sample);
+    /* Caller holds the share access lock, which keeps the parent submission
+     * and its embedded Work alive. This helper takes the passive lock only. */
+    __declspec(noinline) __declspec(code_seg(".text"))
+    VOID CaptureNativePendingOwnerWork(_In_ const VIOGPU_NATIVE_PASSIVE_WORK *work,
+                                       _Out_ VIOGPU_NATIVE_PENDING_OWNER *owner);
+    BOOLEAN NeedNativeMmioFlipDiagnostic();
+    VOID LatchNativeMmioFlipDiagnostic(_In_ const VIOGPU_MMIO_FLIP_DIAGNOSTIC *sample,
+                                        _In_opt_ const VIOGPU_MMIO_FLIP_DIAGNOSTIC *failureSample = NULL);
+    __declspec(noinline) __declspec(code_seg(".text"))
+    VOID LatchNativePendingOwnerDiagnostic(_In_ const VIOGPU_NATIVE_PENDING_OWNER_DIAGNOSTIC *sample);
+    NTSTATUS PublishNativeMmioFlipDiagnostics(HANDLE deviceKey);
+    NTSTATUS PublishNativePendingOwnerDiagnostic(HANDLE deviceKey);
     // Caller holds m_NativePassiveLock; incoming is a not-yet-linked FIFO tail.
     BOOLEAN NativePassiveDispatchReadyLocked(VIOGPU_NATIVE_PASSIVE_WORK *incoming = NULL);
     // Include active, queued, and host-owned work in close/reset drain checks.

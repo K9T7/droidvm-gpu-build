@@ -160,6 +160,15 @@ struct virtqueue_packed {
 
 #define packedvq(vq) ((struct virtqueue_packed *)vq)
 
+static void virtqueue_peek_next_head_packed(struct virtqueue *_vq, unsigned int *head,
+                                           unsigned int *wrap, unsigned int *buffer_id)
+{
+    struct virtqueue_packed *vq = packedvq(_vq);
+    *head = vq->packed.next_avail_idx;
+    *wrap = 0x10000U | (vq->packed.avail_wrap_counter ? 1U : 0U);
+    *buffer_id = vq->free_head;
+}
+
 unsigned int vring_control_block_size_packed(u16 qsize)
 {
     return sizeof(struct virtqueue_packed) + sizeof(struct vring_desc_state_packed) * qsize;
@@ -626,6 +635,7 @@ vring_new_virtqueue_packed(unsigned int index,       /* virtqueue index */
     }
 
     vq->vq.add_buf = virtqueue_add_buf_packed;
+    vq->vq.peek_next_head = virtqueue_peek_next_head_packed;
     vq->vq.detach_unused_buf = virtqueue_detach_unused_buf_packed;
     vq->vq.disable_cb = virtqueue_disable_cb_packed;
     vq->vq.enable_cb = virtqueue_enable_cb_packed;

@@ -158,6 +158,16 @@ static BOOLEAN VioGpuNotifyNativeSchedulerAtDirql(_In_opt_ PVOID context)
         return TRUE; // obsolete notification is already satisfied or reset
     }
     notification->Interface->DxgkCbNotifyInterrupt(notification->Interface->DeviceHandle, &notification->Data);
+    if (VioGpuNativeTimingEnabled() && notification->Data.InterruptType == DXGK_INTERRUPT_DMA_COMPLETED)
+    {
+        // Prepare may suppress a callback or substitute the contiguous
+        // watermark. Observe only the effective callback and its bound epoch.
+        VioGpuNativeTimingId id = {};
+        id.Adapter = reinterpret_cast<ULONG_PTR>(notification->Owner);
+        id.Fence = notification->Data.DmaCompleted.SubmissionFenceId;
+        id.Generation = notification->FenceEpoch;
+        VioGpuNativeTimingEmit(VioGpuTimingFence, id);
+    }
     return TRUE;
 }
 #endif
@@ -243,6 +253,11 @@ VioGpuDod::VioGpuDod(_In_ DEVICE_OBJECT *pPhysicalDeviceObject)
     m_HardwareResetCallerRva = 0;
     m_HardwareResetFirstCallerRva = 0;
     m_ResetRequestPublication = 0;
+    m_MmioFlipSlowPublication = m_MmioFlipFailurePublication = 0;
+    RtlZeroMemory(&m_FirstMmioFlipSlow, sizeof(m_FirstMmioFlipSlow));
+    RtlZeroMemory(&m_FirstMmioFlipFailure, sizeof(m_FirstMmioFlipFailure));
+    m_MmioFlipPendingOwnerPublication = 0;
+    RtlZeroMemory(&m_FirstMmioFlipPendingOwners, sizeof(m_FirstMmioFlipPendingOwners));
     RtlZeroMemory(&m_FirstResetRequest, sizeof(m_FirstResetRequest));
     m_2DDestroyPublication = 0;
     RtlZeroMemory(&m_First2DDestroyFailure, sizeof(m_First2DDestroyFailure));
@@ -311,6 +326,12 @@ VioGpuDod::VioGpuDod(_In_ DEVICE_OBJECT *pPhysicalDeviceObject)
     m_PendingFlipTicks = 0;
     KeInitializeDpc(&m_FlipKickDpc, VioGpuFlipKickDpcRoutine, this);
     KeInitializeMutex(&m_FlipApplyMutex, 0);
+    KeInitializeMutex(&m_NativePublicationMutex, 0);
+    KeInitializeSpinLock(&m_NativeBltScanoutLock);
+    RtlZeroMemory(&m_NativeBltScanout, sizeof(m_NativeBltScanout));
+    m_NativeBltInvalidationEpoch = 1;
+    m_NativeBltRefreshRetryEpoch = 0;
+    m_NativeBltRefreshRetryDue = 0;
     m_NativeFenceHead = 0;
     m_NativeFenceCount = 0;
     RtlZeroMemory(m_NativeFences, sizeof(m_NativeFences));
@@ -327,6 +348,14 @@ VioGpuDod::VioGpuDod(_In_ DEVICE_OBJECT *pPhysicalDeviceObject)
         m_NativeRenderFailure[field] = 0;
     }
     m_NativeRenderFailureRecorded = 0;
+    for (UINT field = 0; field < ARRAYSIZE(m_NativeRenderSubmitContract); ++field)
+    {
+        m_NativeRenderSubmitContract[field] = 0;
+    }
+    m_NativeRenderSubmitContractRecorded = 0;
+    KeInitializeMutex(&m_NativeRenderSubmitPublishMutex, 0);
+    m_NativeContextSwitchQueued = 0;
+    m_NativeContextSwitchRejected = 0;
     m_NativeApertureFailureStatus = 0;
     m_NativeApertureFailureDetail = 0;
     m_NativeApertureFailureRecorded = 0;
@@ -340,6 +369,7 @@ VioGpuDod::VioGpuDod(_In_ DEVICE_OBJECT *pPhysicalDeviceObject)
     InitializeListHead(&m_NativePassiveHostPending);
     m_NativePassivePendingCount = 0;
     m_NativePassiveHostPendingCount = 0;
+    m_NativeAhbPagingTransfers = 0;
     m_NativePassiveWorkerRunning = FALSE;
     RtlZeroMemory(&m_NativeSubmitPerf, sizeof(m_NativeSubmitPerf));
     m_NativeSubmitPerfReported = 0;
@@ -828,6 +858,60 @@ BOOLEAN VioGpuDod::SupportsNativeScanoutGeometry() const
     return IsNativeAhbScanoutEnabled() && m_pHWDevice != NULL && m_pHWDevice->SupportsNativeScanoutGeometry();
 }
 
+BOOLEAN VioGpuDod::SupportsNativeBlt() const
+{
+    return IsNativeAhbScanoutEnabled() && m_pHWDevice != NULL && m_pHWDevice->SupportsNativeBlt();
+}
+
+#include "native_blt_scanout.inl"
+
+VIOGPU_HOST_CONTEXT_RESULT VioGpuDod::QueryNativeBlt(UINT resourceId, ULONGLONG localReset,
+    ULONGLONG cookie, VIOGPU_NATIVE_BLT_IDENTITY *identity)
+{
+    PAGED_CODE();
+    if (identity != NULL) RtlZeroMemory(identity, sizeof(*identity));
+    if (!IsNativeAhbScanoutEnabled() || !AcquireNativeSubmissionOperation())
+        return VioGpuHostContextNotSubmitted;
+    const auto result = m_pHWDevice->QueryNativeBlt(resourceId, localReset, cookie, identity);
+    ReleaseNativeSubmissionOperation();
+    return result;
+}
+
+VIOGPU_HOST_CONTEXT_RESULT VioGpuDod::CopyNativeBlt(const VIOGPU_NATIVE_BLT_COMMAND *command,
+    const VIOGPU_NATIVE_BLT_REGION *regions, ULONGLONG localReset,
+    VIOGPU_NATIVE_BLT_RESPONSE *completed, UINT *rejectionType)
+{
+    PAGED_CODE();
+    if (completed != NULL) RtlZeroMemory(completed, sizeof(*completed));
+    if (rejectionType != NULL) *rejectionType = 0;
+    if (!IsNativeAhbScanoutEnabled() || !AcquireNativeSubmissionOperation())
+        return VioGpuHostContextNotSubmitted;
+    NativePublicationScope publication(this, command != NULL && command->Flags != VIOGPU_NATIVE_BLT_COPY_ONLY);
+    const ULONGLONG epoch = QueryNativeBltInvalidationEpoch();
+    const auto result = m_pHWDevice->CopyNativeBlt(command, regions, localReset, completed, rejectionType);
+    if (result == VioGpuHostContextConfirmed && command != NULL &&
+        (command->Flags == VIOGPU_NATIVE_BLT_PUBLISH || command->Flags == VIOGPU_NATIVE_BLT_PUBLISH_ONLY))
+    {
+        KIRQL irql;
+        KeAcquireSpinLock(&m_NativeBltScanoutLock, &irql);
+        if (epoch == QueryNativeBltInvalidationEpoch() && !IsHardwareResetRequested() &&
+            m_pHWDevice->NativeBltResetCurrent(localReset))
+        {
+            m_NativeBltScanout.Endpoint = command->Destination;
+            m_NativeBltScanout.HostReset = command->HostResetGeneration;
+            m_NativeBltScanout.LocalReset = localReset;
+            m_NativeBltScanout.Epoch = epoch;
+            ++m_NativeBltScanout.Revision;
+            m_NativeBltScanout.Valid = TRUE;
+            m_NativeBltScanout.RefreshRequested = FALSE;
+            InterlockedExchange64(&m_NativeBltRefreshRetryEpoch, 0);
+        }
+        KeReleaseSpinLock(&m_NativeBltScanoutLock, irql);
+    }
+    ReleaseNativeSubmissionOperation();
+    return result;
+}
+
 BOOLEAN VioGpuDod::QueryNativeScanoutState(VIOGPU_SCANOUT_GEOMETRY *geometry,
                                           VIOGPU_SCANOUT_PROFILE *profile, ULONGLONG *localReset)
 {
@@ -1059,6 +1143,27 @@ VIOGPU_HOST_CONTEXT_RESULT VioGpuDod::PageNativeAhb(UINT resourceId, ULONGLONG g
     const auto result = m_pHWDevice->PageNativeAhb(resourceId, generation, operation, offset, length, pattern, data);
     ReleaseNativeSubmissionOperation();
     return result;
+}
+
+VOID VioGpuDod::BeginNativeAhbPagingTransfer(void)
+{
+    PAGED_CODE();
+    InterlockedIncrement(&m_NativeAhbPagingTransfers);
+}
+
+VOID VioGpuDod::EndNativeAhbPagingTransfer(void)
+{
+    PAGED_CODE();
+    const LONG remaining = InterlockedDecrement(&m_NativeAhbPagingTransfers);
+    NT_ASSERT(remaining >= 0);
+    /* Do not retain rundown across the paging transaction or force this count
+     * to zero during reset: cancelled workers still own their matching End.
+     * Only the last owner needs the live hardware pointer for a wakeup. */
+    if (remaining == 0 && AcquireNativeSubmissionOperation())
+    {
+        m_pHWDevice->ResumeDeferredScanoutRefresh();
+        ReleaseNativeSubmissionOperation();
+    }
 }
 
 #pragma code_seg(push)
@@ -1382,6 +1487,11 @@ BOOLEAN VioGpuDod::RetireNativeSubmissionFence(_In_ UINT fenceId, _Out_ UINT *co
 
     KIRQL oldIrql;
     KeAcquireSpinLock(&m_NativeFenceLock, &oldIrql);
+    if (IsHardwareResetRequested() || InterlockedCompareExchange(&m_NativeFenceNotificationClosed, 0, 0))
+    {
+        KeReleaseSpinLock(&m_NativeFenceLock, oldIrql);
+        return FALSE;
+    }
     VIOGPU_NATIVE_FENCE_ENTRY *match = NULL;
     for (UINT offset = 0; offset < m_NativeFenceCount; ++offset)
     {
@@ -1598,6 +1708,24 @@ VOID VioGpuDod::AcquireFlipApply(void)
 VOID VioGpuDod::ReleaseFlipApply(void)
 {
     KeReleaseMutex(&m_FlipApplyMutex, FALSE);
+}
+
+BOOLEAN VioGpuDod::TryAcquireFlipApply(void)
+{
+    NT_ASSERT(KeGetCurrentIrql() == PASSIVE_LEVEL);
+    LARGE_INTEGER timeout = {};
+    return KeWaitForSingleObject(&m_FlipApplyMutex, Executive, KernelMode, FALSE, &timeout) == STATUS_SUCCESS;
+}
+
+VOID VioGpuDod::AcquireNativePublication(void)
+{
+    NT_ASSERT(KeGetCurrentIrql() == PASSIVE_LEVEL);
+    (VOID) KeWaitForSingleObject(&m_NativePublicationMutex, Executive, KernelMode, FALSE, NULL);
+}
+
+VOID VioGpuDod::ReleaseNativePublication(void)
+{
+    KeReleaseMutex(&m_NativePublicationMutex, FALSE);
 }
 
 PVOID VioGpuDod::TakePendingFlip(void)
@@ -2041,7 +2169,9 @@ BOOLEAN VioGpuDod::QueueNativeSoftwareSubmissionCompletion(_In_ UINT fenceId,
     KIRQL oldIrql;
     KeAcquireSpinLock(&m_NativeFenceLock, &oldIrql);
     UINT submitted = static_cast<UINT>(m_NativeSubmittedFence);
-    BOOLEAN valid = m_NativeFenceCount < VioGpuNativeFenceTrackerCapacity &&
+    BOOLEAN valid = !IsHardwareResetRequested() &&
+                    !InterlockedCompareExchange(&m_NativeFenceNotificationClosed, 0, 0) &&
+                    m_NativeFenceCount < VioGpuNativeFenceTrackerCapacity &&
                     (submitted == 0 || static_cast<LONG>(fenceId - submitted) > 0);
     for (UINT offset = 0; valid && offset < m_NativeFenceCount; ++offset)
     {
@@ -2097,6 +2227,15 @@ BOOLEAN VioGpuDod::DrainNativeSoftwareSubmissionCompletionsFromDpc(void)
     UINT completedFence = 0;
     KIRQL oldIrql;
     KeAcquireSpinLock(&m_NativeFenceLock, &oldIrql);
+    /* A queued DPC may run after reset was requested. Leave those fences and
+     * QueryCurrentFence's endpoint unchanged until the reset retires them.
+     * The gate check under the tracker lock is the software barrier's
+     * linearization point relative to a concurrent reset request. */
+    if (IsHardwareResetRequested() || InterlockedCompareExchange(&m_NativeFenceNotificationClosed, 0, 0))
+    {
+        KeReleaseSpinLock(&m_NativeFenceLock, oldIrql);
+        return TRUE;
+    }
     for (UINT offset = 0; offset < m_NativeFenceCount; ++offset)
     {
         UINT index = (m_NativeFenceHead + offset) % VioGpuNativeFenceTrackerCapacity;
@@ -2269,6 +2408,135 @@ VOID VioGpuDod::ReleaseNativePassiveDispatch(_Inout_ VIOGPU_NATIVE_PASSIVE_WORK 
      * here or queue another dispatcher from inside the active dispatcher. */
     if (handedOff)
         VioGpuWddmWakeNativeImportWaiters(this);
+}
+
+/* The passive lock protects active-pointer publication and object lifetime.
+ * Routine/Context/FenceId are immutable while active; State transitions and
+ * queue counts use this lock. Closing is a separate volatile/interlocked value.
+ * These observations are not a single transactional snapshot. Two flags from
+ * other synchronization domains are not read; their reserved slots are unknown.
+ * Called at most once per diagnostic-enabled apply; no list walk or ownership
+ * reference is created. Access->passive is the existing admission lock order. */
+__declspec(noinline) __declspec(code_seg(".text"))
+VOID VioGpuDod::CaptureNativeMmioFlipDispatch(VIOGPU_MMIO_FLIP_DIAGNOSTIC *sample)
+{
+    sample->ReservedDisplayReleaseWait = MAXULONG;
+    sample->ReservedPipelineEligible = MAXULONG;
+    KIRQL irql;
+    KeAcquireSpinLock(&m_NativePassiveLock, &irql);
+    sample->DispatchQpc = KeQueryPerformanceCounter(NULL).QuadPart;
+    sample->DispatcherQueued = m_NativePassiveWorkerQueued;
+    sample->DispatcherRunning = m_NativePassiveWorkerRunning;
+    sample->DispatcherClosing = m_NativePassiveClosing;
+    sample->DispatcherPending = m_NativePassivePendingCount;
+    sample->DispatcherHostPending = m_NativePassiveHostPendingCount;
+    const auto work = m_NativePassiveActiveWork;
+    if (work != NULL)
+    {
+        sample->ActiveWorkToken = reinterpret_cast<ULONG_PTR>(work);
+        sample->ActiveWorkRoutineToken = reinterpret_cast<ULONG_PTR>(work->Routine);
+        sample->ActiveWorkContextToken = reinterpret_cast<ULONG_PTR>(work->Context);
+        sample->ActiveWorkState = work->State;
+        sample->ActiveWorkFenceId = work->FenceId;
+    }
+    KeReleaseSpinLock(&m_NativePassiveLock, irql);
+}
+
+/* The caller holds g_VioGpuNativeAccessLock while the containing import link
+ * is live. Work fields are protected by m_NativePassiveLock; access->passive
+ * is the existing lock order used by native admission. */
+__declspec(noinline) __declspec(code_seg(".text"))
+VOID VioGpuDod::CaptureNativePendingOwnerWork(const VIOGPU_NATIVE_PASSIVE_WORK *work,
+                                              VIOGPU_NATIVE_PENDING_OWNER *owner)
+{
+    if (work == NULL || owner == NULL)
+        return;
+    KIRQL irql;
+    KeAcquireSpinLock(&m_NativePassiveLock, &irql);
+    owner->WorkQpc = KeQueryPerformanceCounter(NULL).QuadPart;
+    owner->WorkState = static_cast<ULONG>(InterlockedCompareExchange(const_cast<volatile LONG *>(&work->State), 0, 0));
+    owner->WorkFenceId = work->FenceId;
+    owner->WorkRetired = static_cast<ULONG>(InterlockedCompareExchange(const_cast<volatile LONG *>(&work->Retired), 0, 0));
+    owner->DisplayReleaseWait = static_cast<ULONG>(InterlockedCompareExchange(const_cast<volatile LONG *>(&work->DisplayReleaseWait), 0, 0));
+    owner->PipelineEligible = work->PipelineEligible ? 1U : 0U;
+    KeReleaseSpinLock(&m_NativePassiveLock, irql);
+}
+
+BOOLEAN VioGpuDod::NeedNativeMmioFlipDiagnostic()
+{
+    return InterlockedCompareExchange(&m_MmioFlipSlowPublication, 0, 0) == 0 ||
+           InterlockedCompareExchange(&m_MmioFlipFailurePublication, 0, 0) == 0 ||
+           InterlockedCompareExchange(&m_MmioFlipPendingOwnerPublication, 0, 0) == 0;
+}
+
+/* Independent first writers: an ordinary slow frame cannot consume failure.
+ * Claim=1 is never readable; release-publish=2 makes the payload immutable. */
+VOID VioGpuDod::LatchNativeMmioFlipDiagnostic(const VIOGPU_MMIO_FLIP_DIAGNOSTIC *sample,
+                                             const VIOGPU_MMIO_FLIP_DIAGNOSTIC *failureSample)
+{
+    if (sample == NULL) return;
+    if (sample->TotalUsec >= 2000 && InterlockedCompareExchange(&m_MmioFlipSlowPublication, 1, 0) == 0)
+    {
+        m_FirstMmioFlipSlow = *sample;
+        m_FirstMmioFlipSlow.Valid = 1;
+        InterlockedExchange(&m_MmioFlipSlowPublication, 2);
+    }
+    if (sample->Status != static_cast<ULONG>(STATUS_SUCCESS) &&
+        InterlockedCompareExchange(&m_MmioFlipFailurePublication, 1, 0) == 0)
+    {
+        m_FirstMmioFlipFailure = failureSample != NULL ? *failureSample : *sample;
+        m_FirstMmioFlipFailure.Valid = 1;
+        InterlockedExchange(&m_MmioFlipFailurePublication, 2);
+    }
+}
+
+/* Called inside the existing destroy publisher's read/write mutex. Each
+ * REG_BINARY has its schema/size/valid in the same atomic registry value;
+ * a failed write cannot expose a separate stale success marker. */
+NTSTATUS VioGpuDod::PublishNativeMmioFlipDiagnostics(HANDLE deviceKey)
+{
+    PAGED_CODE();
+    VIOGPU_MMIO_FLIP_DIAGNOSTIC snapshot = {};
+    snapshot.Schema = 1;
+    snapshot.Bytes = sizeof(snapshot);
+    if (InterlockedCompareExchange(&m_MmioFlipSlowPublication, 0, 0) == 2)
+        snapshot = m_FirstMmioFlipSlow;
+    UNICODE_STRING name;
+    RtlInitUnicodeString(&name, L"NativeMmioFlipFirstSlowV1");
+    NTSTATUS status = ZwSetValueKey(deviceKey, &name, 0, REG_BINARY, &snapshot, sizeof(snapshot));
+    if (!NT_SUCCESS(status)) return status;
+    RtlZeroMemory(&snapshot, sizeof(snapshot));
+    snapshot.Schema = 1;
+    snapshot.Bytes = sizeof(snapshot);
+    if (InterlockedCompareExchange(&m_MmioFlipFailurePublication, 0, 0) == 2)
+        snapshot = m_FirstMmioFlipFailure;
+    RtlInitUnicodeString(&name, L"NativeMmioFlipFirstFailureV1");
+    return ZwSetValueKey(deviceKey, &name, 0, REG_BINARY, &snapshot, sizeof(snapshot));
+}
+
+NTSTATUS VioGpuDod::PublishNativePendingOwnerDiagnostic(HANDLE deviceKey)
+{
+    PAGED_CODE();
+    VIOGPU_NATIVE_PENDING_OWNER_DIAGNOSTIC snapshot = {};
+    snapshot.Schema = 1;
+    snapshot.Bytes = sizeof(snapshot);
+    if (InterlockedCompareExchange(&m_MmioFlipPendingOwnerPublication, 0, 0) == 2)
+        snapshot = m_FirstMmioFlipPendingOwners;
+    UNICODE_STRING name;
+    RtlInitUnicodeString(&name, L"NativeMmioFlipPendingOwnersV1");
+    return ZwSetValueKey(deviceKey, &name, 0, REG_BINARY, &snapshot, sizeof(snapshot));
+}
+
+__declspec(noinline) __declspec(code_seg(".text"))
+VOID VioGpuDod::LatchNativePendingOwnerDiagnostic(const VIOGPU_NATIVE_PENDING_OWNER_DIAGNOSTIC *sample)
+{
+    if (sample == NULL ||
+        InterlockedCompareExchange(&m_MmioFlipPendingOwnerPublication, 1, 0) != 0)
+        return;
+    m_FirstMmioFlipPendingOwners = *sample;
+    m_FirstMmioFlipPendingOwners.Valid = 1;
+    KeMemoryBarrier();
+    InterlockedExchange(&m_MmioFlipPendingOwnerPublication, 2);
 }
 
 BOOLEAN VioGpuDod::TryResumeNativePassiveDispatch(VIOGPU_NATIVE_PASSIVE_WORK *work)
@@ -3335,6 +3603,31 @@ _IRQL_requires_max_(DISPATCH_LEVEL) BOOLEAN VioGpuDod::QueryNativeContextReadine
 }
 #pragma code_seg(pop)
 
+_IRQL_requires_max_(PASSIVE_LEVEL) BOOLEAN VioGpuDod::QueryNativeSurfaceCapabilities(
+    _Out_ ULONGLONG *resetGeneration, _Out_ UINT *capabilities)
+{
+    PAGED_CODE();
+    if (resetGeneration == NULL || capabilities == NULL) return FALSE;
+    *resetGeneration = 0; *capabilities = 0;
+    if (!ExAcquireRundownProtection(&m_HardwareOperations)) return FALSE;
+    VioGpuAdapter *adapter = m_pHWDevice;
+    GPU_CAPSET_DRM capset = {};
+    ULONGLONG generation = 0;
+    BOOLEAN ready = IsDriverActive() && !IsHardwareResetRequested() && adapter != NULL &&
+        adapter->QueryNativeContextReadiness(&capset, NULL, NULL, &generation) && generation != 0;
+    UINT supported = 0;
+#if defined(VIOGPU_NATIVE_CONTEXT)
+    if (ready && IsNativeAhbScanoutEnabled() && adapter->SupportsNativeBlt())
+        supported = VIOGPU_WDDM_NATIVE_SURFACE_CAP_BLT;
+    if (ready) ready = adapter->NativeBltResetCurrent(generation);
+#endif
+    ready = ready && IsDriverActive() && !IsHardwareResetRequested() &&
+        InterlockedCompareExchange64(&m_RuntimeAdapterLuid, 0, 0) != 0;
+    if (ready) { *resetGeneration = generation; *capabilities = supported; }
+    ExReleaseRundownProtection(&m_HardwareOperations);
+    return ready;
+}
+
 NTSTATUS VioGpuDod::CreateNativeContext(_Inout_ VIOGPU_NATIVE_CONTEXT_REGISTRATION *context,
                                         _In_ ULONGLONG expectedResetGeneration)
 {
@@ -3585,6 +3878,11 @@ NTSTATUS VioGpuDod::SetPowerState(_In_ ULONG HardwareUid,
                 RequestHardwareResetAtAnyIrql();
                 return STATUS_DEVICE_NOT_READY;
             }
+            /* Old paging owners can exit after StartWorkThread while the
+             * outer adapter is still Recovering, so their submission-gated
+             * wake is refused. Power transition ownership keeps m_pHWDevice
+             * alive here; rearm only after Active and both queues reopen. */
+            m_pHWDevice->ResumeDeferredScanoutRefresh();
 #endif
         }
         if (NT_SUCCESS(Status))
@@ -4032,12 +4330,16 @@ BOOLEAN VioGpuDod::CrtcVsyncDue(void)
         {
             ++m_CrtcVblankCadence.ResyncCount;
             m_CrtcVblankCadence.MissedWholePeriods += late / period;
-            // Resync discards fractional phase as well as whole missed periods.
-            m_CrtcVblankCadence.ResyncPhaseTicks += late;
+            // Count actual deadline advance beyond this one delivered period.
+            // Grid-preserving skips lose whole periods, never fractional phase.
+            const ULONGLONG skippedTicks = static_cast<ULONGLONG>(m_CrtcNextDueTicks) -
+                                           static_cast<ULONGLONG>(dueAt) - static_cast<ULONGLONG>(period);
+            m_CrtcVblankCadence.ResyncPhaseTicks += skippedTicks;
         }
     }
-    else if (period <= 0)
+    else if (period <= 0 || now >= dueAt)
     {
+        // Legacy field also covers an unrepresentable future grid deadline.
         ++m_CrtcVblankCadence.InvalidPeriodCount;
     }
     else
@@ -4046,7 +4348,9 @@ BOOLEAN VioGpuDod::CrtcVsyncDue(void)
     }
     KeReleaseSpinLock(&m_CrtcTimingLock, oldIrql);
     /* A late vsync delays every compositor frame that waits on it. */
-    if (due && now - dueAt > frequency.QuadPart / 1000)
+    if (due && frequency.QuadPart > 0 &&
+        static_cast<ULONGLONG>(now) - static_cast<ULONGLONG>(dueAt) >
+            static_cast<ULONGLONG>(frequency.QuadPart / 1000))
     {
         CountDisplayEvent(VioGpuVsyncLateOver1ms);
     }
@@ -7401,6 +7705,7 @@ __declspec(noinline) VOID VioGpuDod::RequestHardwareResetAtAnyIrql(void)
 #endif
     LONG previousState = InterlockedExchange(&m_HardwareResetState, VioGpuHardwareResetRequested);
 #if defined(VIOGPU_NATIVE_CONTEXT)
+    InvalidateNativeBltAtAnyIrql();
     UNREFERENCED_PARAMETER(previousState);
     if (callerRva != 0 && callerRva <= MAXULONG)
     {
@@ -8104,6 +8409,29 @@ VOID VioGpuDod::RecordNativeAllocationRangeDiagnostic(_In_ NTSTATUS status,
                reasonWrite);
 }
 
+NTSTATUS VioGpuDod::PublishNativeRenderSubmitContractSnapshot(HANDLE deviceKey)
+{
+    PAGED_CODE();
+    // DestroyAllocation can run concurrently. Serialize only this read/write
+    // pair so an older unpublished exporter cannot overwrite complete evidence.
+    NTSTATUS status = KeWaitForSingleObject(&m_NativeRenderSubmitPublishMutex, Executive, KernelMode, FALSE, NULL);
+    if (!NT_SUCCESS(status))
+    {
+        return status;
+    }
+    // One atomic registry value: schema, published flag, then 26 immutable fields.
+    DWORD snapshot[28] = {1, 0};
+    snapshot[1] = ReadNativeRenderSubmitContract(&snapshot[2], 26);
+    UNICODE_STRING name;
+    RtlInitUnicodeString(&name, L"NativeRenderSubmitContractSnapshot");
+    status = ZwSetValueKey(deviceKey, &name, 0, REG_BINARY, snapshot, sizeof(snapshot));
+    if (NT_SUCCESS(status)) status = PublishNativeMmioFlipDiagnostics(deviceKey);
+    const NTSTATUS pendingOwnerStatus = PublishNativePendingOwnerDiagnostic(deviceKey);
+    if (NT_SUCCESS(status)) status = pendingOwnerStatus;
+    KeReleaseMutex(&m_NativeRenderSubmitPublishMutex, FALSE);
+    return status;
+}
+
 VOID VioGpuDod::RecordNativeAllocationDestroyDiagnostic(_In_ DWORD stage,
                                                         _In_ NTSTATUS status,
                                                         _In_ DWORD detail,
@@ -8166,6 +8494,8 @@ VOID VioGpuDod::RecordNativeAllocationDestroyDiagnostic(_In_ DWORD stage,
     DWORD preemptReset = ReadNativePreemptResetCount();
     DWORD completionDropped = ReadNativeCompletionDroppedCount();
     DWORD completionDroppedFence = ReadNativeCompletionDroppedFenceId();
+    DWORD contextSwitchQueued = static_cast<DWORD>(InterlockedCompareExchange(&m_NativeContextSwitchQueued, 0, 0));
+    DWORD contextSwitchRejected = static_cast<DWORD>(InterlockedCompareExchange(&m_NativeContextSwitchRejected, 0, 0));
     DWORD resetDeviceCallerRva = ReadResetDeviceCallerRva();
     DWORD resetDeviceCount = ReadResetDeviceCount();
     DWORD fenceTraceIndex = VioGpuReadFenceTraceIndex();
@@ -8335,6 +8665,9 @@ VOID VioGpuDod::RecordNativeAllocationDestroyDiagnostic(_In_ DWORD stage,
     VIOGPU_SYNCHRONOUS_ADMISSION_DIAGNOSTIC firstAdmission = {};
     DWORD firstAdmissionValid =
         m_pHWDevice != NULL && m_pHWDevice->GetFirstSynchronousAdmission(&firstAdmission) ? 1U : 0U;
+    VIOGPU_QUEUE_FAILURE_DIAGNOSTIC firstQueueFailure = {};
+    DWORD firstQueueFailureValid =
+        m_pHWDevice != NULL && m_pHWDevice->GetFirstQueueFailure(&firstQueueFailure) ? 1U : 0U;
     VIOGPU_RESET_REQUEST_DIAGNOSTIC firstReset = {};
     DWORD firstResetValid = GetFirstResetRequest(&firstReset) ? 1U : 0U;
     VIOGPU_2D_DESTROY_DIAGNOSTIC firstDestroy = {};
@@ -8416,6 +8749,10 @@ VOID VioGpuDod::RecordNativeAllocationDestroyDiagnostic(_In_ DWORD stage,
                                                                                                          L"tionDroppedF"
                                                                                                          L"enceId",
                                                                                                          &completionDroppedFence},
+                                                                                                        {L"NativeContextSwitchQueued",
+                                                                                                         &contextSwitchQueued},
+                                                                                                        {L"NativeContextSwitchRejected",
+                                                                                                         &contextSwitchRejected},
                                                                                                         {L"NativeResetD"
                                                                                                          L"eviceCallerR"
                                                                                                          L"va",
@@ -9020,6 +9357,23 @@ VOID VioGpuDod::RecordNativeAllocationDestroyDiagnostic(_In_ DWORD stage,
                                                                                                         {L"NativeAdapterAdmissionEpochGeneration", &firstAdmission.EpochGeneration},
                                                                                                         {L"NativeAdapterAdmissionTimeLow", &firstAdmission.TimeLow},
                                                                                                         {L"NativeAdapterAdmissionTimeHigh", &firstAdmission.TimeHigh},
+                                                                                                        {L"NativeQueueFailureValid", &firstQueueFailureValid},
+                                                                                                        {L"NativeQueueFailureStage", &firstQueueFailure.Stage},
+                                                                                                        {L"NativeQueueFailureResult", &firstQueueFailure.Result},
+                                                                                                        {L"NativeQueueFailureQueueFlags", &firstQueueFailure.QueueFlags},
+                                                                                                        {L"NativeQueueFailureDescriptorCapacity", &firstQueueFailure.DescriptorCapacity},
+                                                                                                        {L"NativeQueueFailureOutCount", &firstQueueFailure.OutCount},
+                                                                                                        {L"NativeQueueFailureInCount", &firstQueueFailure.InCount},
+                                                                                                        {L"NativeQueueFailureCommandBytes", &firstQueueFailure.CommandBytes},
+                                                                                                        {L"NativeQueueFailureDataBytes", &firstQueueFailure.DataBytes},
+                                                                                                        {L"NativeQueueFailureResponseBytes", &firstQueueFailure.ResponseBytes},
+                                                                                                        {L"NativeQueueFailureFlags", &firstQueueFailure.Flags},
+                                                                                                        {L"NativeQueueFailureType", &firstQueueFailure.Type},
+                                                                                                        {L"NativeQueueFailureContextId", &firstQueueFailure.ContextId},
+                                                                                                        {L"NativeQueueFailureResourceId", &firstQueueFailure.ResourceId},
+                                                                                                        {L"NativeQueueFailureEpochGeneration", &firstQueueFailure.EpochGeneration},
+                                                                                                        {L"NativeQueueFailureTimeLow", &firstQueueFailure.TimeLow},
+                                                                                                        {L"NativeQueueFailureTimeHigh", &firstQueueFailure.TimeHigh},
                                                                                                         {L"NativeResetRequestValid", &firstResetValid},
                                                                                                         {L"NativeResetRequestCallerRva", &firstReset.CallerRva},
                                                                                                         {L"NativeResetRequestHardwareState", &firstReset.HardwareState},
@@ -9203,6 +9557,10 @@ VOID VioGpuDod::RecordNativeAllocationDestroyDiagnostic(_In_ DWORD stage,
     if (NT_SUCCESS(writeStatus))
     {
         writeStatus = PublishCrtcVblankCadence(deviceKey);
+    }
+    if (NT_SUCCESS(writeStatus))
+    {
+        writeStatus = PublishNativeRenderSubmitContractSnapshot(deviceKey);
     }
     ZwClose(deviceKey);
 
@@ -11949,6 +12307,9 @@ __declspec(code_seg(".text")) void VioGpuAdapter::CompleteNativeSubmitRundown(vo
         return;
     }
     m_NativeSubmitClosing = TRUE;
+    // No new Copy can capture the replacement epoch after this gate closes.
+    // Existing callers retain the old epoch until their rundown is released.
+    m_pVioGpuDod->InvalidateNativeBltAtAnyIrql();
     KeReleaseSpinLock(&m_NativeSubmitRundownLock, oldIrql);
 
     ExWaitForRundownProtectionRelease(&m_NativeSubmitRundown);
@@ -12104,6 +12465,11 @@ NTSTATUS VioGpuAdapter::NegotiateNativeContextFeatures(void)
         !AckFeature(VIRTIO_GPU_F_NATIVE_SCANOUT_GEOMETRY))
         return STATUS_NOT_SUPPORTED;
 
+    if (SupportsNativeAhbPaging() &&
+        virtio_is_feature_enabled(m_u64HostFeatures, VIOGPU_NATIVE_BLT_FEATURE) &&
+        !AckFeature(VIOGPU_NATIVE_BLT_FEATURE))
+        return STATUS_NOT_SUPPORTED;
+
     return STATUS_SUCCESS;
 }
 
@@ -12132,6 +12498,63 @@ BOOLEAN VioGpuAdapter::SupportsNativeScanoutGeometry() const
 {
     return SupportsNativeAhbPaging() &&
         virtio_is_feature_enabled(m_u64GuestFeatures, VIRTIO_GPU_F_NATIVE_SCANOUT_GEOMETRY);
+}
+
+__declspec(code_seg(".text"))
+BOOLEAN VioGpuAdapter::SupportsNativeBlt() const
+{
+    return SupportsNativeAhbPaging() &&
+        virtio_is_feature_enabled(m_u64GuestFeatures, VIOGPU_NATIVE_BLT_FEATURE);
+}
+
+VIOGPU_HOST_CONTEXT_RESULT VioGpuAdapter::QueryNativeBlt(UINT resourceId, ULONGLONG localReset,
+    ULONGLONG cookie, VIOGPU_NATIVE_BLT_IDENTITY *identity)
+{
+    PAGED_CODE();
+    if (identity == NULL) return VioGpuHostContextNotSubmitted;
+    RtlZeroMemory(identity, sizeof(*identity));
+    if (!SupportsNativeBlt() || localReset == 0 || m_pVioGpuDod->IsHardwareResetRequested() ||
+        localReset != static_cast<ULONGLONG>(InterlockedCompareExchange64(&m_NativeContextResetGeneration, 0, 0)))
+        return VioGpuHostContextNotSubmitted;
+    const auto result = m_CtrlQueue.QueryNativeBltSynchronous(resourceId, cookie, TRUE, identity);
+    if (m_pVioGpuDod->IsHardwareResetRequested() ||
+        localReset != static_cast<ULONGLONG>(InterlockedCompareExchange64(&m_NativeContextResetGeneration, 0, 0)))
+    {
+        RtlZeroMemory(identity, sizeof(*identity));
+        return VioGpuHostContextUnknown;
+    }
+    return result;
+}
+
+VIOGPU_HOST_CONTEXT_RESULT VioGpuAdapter::CopyNativeBlt(const VIOGPU_NATIVE_BLT_COMMAND *command,
+    const VIOGPU_NATIVE_BLT_REGION *regions, ULONGLONG localReset,
+    VIOGPU_NATIVE_BLT_RESPONSE *completed, UINT *rejectionType)
+{
+    PAGED_CODE();
+    if (rejectionType != NULL) *rejectionType = 0;
+    if (completed == NULL) return VioGpuHostContextNotSubmitted;
+    RtlZeroMemory(completed, sizeof(*completed));
+    if (!SupportsNativeBlt() || localReset == 0 || m_pVioGpuDod->IsHardwareResetRequested() ||
+        localReset != static_cast<ULONGLONG>(InterlockedCompareExchange64(&m_NativeContextResetGeneration, 0, 0)))
+        return VioGpuHostContextNotSubmitted;
+    const auto result = m_CtrlQueue.CopyNativeBltSynchronous(command, regions, TRUE, completed, rejectionType);
+    if (result == VioGpuHostContextConfirmed &&
+        (command->Flags == VIOGPU_NATIVE_BLT_PUBLISH || command->Flags == VIOGPU_NATIVE_BLT_PUBLISH_ONLY ||
+         command->Flags == VIOGPU_NATIVE_BLT_REFRESH_ONLY) && !m_pVioGpuDod->IsHardwareResetRequested() &&
+        localReset == static_cast<ULONGLONG>(InterlockedCompareExchange64(&m_NativeContextResetGeneration, 0, 0)))
+    {
+        /* Keep the scanout latch in the same hardware rundown as the host
+         * completion. Never borrow a replacement adapter after returning. */
+        LatchFlippedScanout(command->Destination.ResourceId, command->Destination.Width, command->Destination.Height);
+    }
+    if (m_pVioGpuDod->IsHardwareResetRequested() ||
+        localReset != static_cast<ULONGLONG>(InterlockedCompareExchange64(&m_NativeContextResetGeneration, 0, 0)))
+    {
+        RtlZeroMemory(completed, sizeof(*completed));
+        if (rejectionType != NULL) *rejectionType = 0;
+        return VioGpuHostContextUnknown;
+    }
+    return result;
 }
 
 BOOLEAN VioGpuAdapter::QueryNativeScanoutState(VIOGPU_SCANOUT_GEOMETRY *geometry,
@@ -12941,6 +13364,9 @@ VIOGPU_HOST_CONTEXT_RESULT VioGpuAdapter::Set2DScanout(_In_ UINT scanoutId,
     }
     *previousResourceId = 0;
 
+#if defined(VIOGPU_NATIVE_CONTEXT)
+    VioGpuDod::NativePublicationScope publication(m_pVioGpuDod, SupportsNativeBlt());
+#endif
     NTSTATUS status = WaitScanoutLifecycle();
     if (status != STATUS_SUCCESS)
     {
@@ -12979,6 +13405,9 @@ VIOGPU_HOST_CONTEXT_RESULT VioGpuAdapter::Set2DScanout(_In_ UINT scanoutId,
         RecordActiveScanout(resourceId, width, height, layout != NULL, nativeResource, nativeAhb);
         m_2DScanoutResourceId = resourceId;
         m_2DScanoutResetGeneration = resourceId == 0 ? 0 : operationGeneration;
+#if defined(VIOGPU_NATIVE_CONTEXT)
+        if (resourceId == 0) m_pVioGpuDod->ForgetNativeBltScanout(0, operationGeneration);
+#endif
     }
     else if (result == VioGpuHostContextUnknown)
     {
@@ -13000,6 +13429,9 @@ VIOGPU_HOST_CONTEXT_RESULT VioGpuAdapter::Detach2DScanoutResource(_In_ UINT reso
     }
     *detached = FALSE;
 
+#if defined(VIOGPU_NATIVE_CONTEXT)
+    VioGpuDod::NativePublicationScope publication(m_pVioGpuDod, SupportsNativeBlt());
+#endif
     NTSTATUS status = WaitScanoutLifecycle();
     if (status != STATUS_SUCCESS)
     {
@@ -13032,6 +13464,10 @@ VIOGPU_HOST_CONTEXT_RESULT VioGpuAdapter::Detach2DScanoutResource(_In_ UINT reso
     VIOGPU_HOST_CONTEXT_RESULT result = m_CtrlQueue.SetScanoutSynchronous(0, 0, 0, 0, 0, 0);
     if (result == VioGpuHostContextConfirmed)
     {
+#if defined(VIOGPU_NATIVE_CONTEXT)
+        // Only this branch actually detached the current scanout.
+        m_pVioGpuDod->ForgetNativeBltScanout(0, operationGeneration);
+#endif
         m_2DScanoutResourceId = 0;
         m_2DScanoutResetGeneration = 0;
         *detached = TRUE;
@@ -13352,12 +13788,18 @@ VIOGPU_HOST_CONTEXT_RESULT VioGpuAdapter::Destroy2DResource(_In_ UINT resourceId
                                                      VioGpuHostContextNotSubmitted);
         return VioGpuHostContextNotSubmitted;
     }
+#if defined(VIOGPU_NATIVE_CONTEXT)
+    // Mandatory paging teardown waits only for a host publication, never for
+    // FlipApply (which can be waiting for a producer that needs this paging).
+    VioGpuDod::NativePublicationScope publication(m_pVioGpuDod, SupportsNativeBlt());
+#endif
     auto recordFailure = [&](ULONG stage, VIOGPU_HOST_CONTEXT_RESULT result) {
         if (m_pVioGpuDod != NULL)
             m_pVioGpuDod->RecordNative2DDestroyFailure(
                 stage, resourceId, static_cast<ULONG>(*resourceState), *resourceResetGeneration,
                 static_cast<ULONGLONG>(InterlockedCompareExchange64(&m_NativeContextResetGeneration, 0, 0)), result);
     };
+    const ULONGLONG originalResourceEpoch = *resourceResetGeneration;
     BOOLEAN retired = FALSE;
     if (!Reconcile2DResourceAfterReset(resourceState, resourceResetGeneration, &retired))
     {
@@ -13366,6 +13808,9 @@ VIOGPU_HOST_CONTEXT_RESULT VioGpuAdapter::Destroy2DResource(_In_ UINT resourceId
     }
     if (*resourceState == VioGpu2DResourceNone)
     {
+#if defined(VIOGPU_NATIVE_CONTEXT)
+        if (originalResourceEpoch != 0) m_pVioGpuDod->ForgetNativeBltScanout(resourceId, originalResourceEpoch);
+#endif
         *released = TRUE;
         return VioGpuHostContextConfirmed;
     }
@@ -13408,6 +13853,9 @@ VIOGPU_HOST_CONTEXT_RESULT VioGpuAdapter::Destroy2DResource(_In_ UINT resourceId
         recordFailure(failureStage, result);
     if (result == VioGpuHostContextConfirmed)
     {
+#if defined(VIOGPU_NATIVE_CONTEXT)
+        m_pVioGpuDod->ForgetNativeBltScanout(resourceId, operationGeneration);
+#endif
         *resourceState = VioGpu2DResourceNone;
         *resourceResetGeneration = 0;
         *released = TRUE;
@@ -15319,7 +15767,10 @@ __declspec(code_seg(".text")) __declspec(noinline) NTSTATUS VioGpuAdapter::WaitN
     {
         m_pVioGpuDod->RecordNativeContextLifecycleGaveUp();
     }
-    return STATUS_TIMEOUT;
+    // STATUS_TIMEOUT is an NT_SUCCESS wait result, but no mutex was acquired.
+    // This helper also feeds operation/DDI callers: never let an unsatisfied
+    // wait masquerade as successful context construction at those boundaries.
+    return STATUS_IO_TIMEOUT;
 }
 
 __declspec(code_seg(".text")) BOOLEAN VioGpuAdapter::AcquireNativeContextSnapshot(_Inout_ VIOGPU_NATIVE_CONTEXT_REGISTRATION *context,
@@ -16388,6 +16839,9 @@ NTSTATUS VioGpuAdapter::StartWorkThread(void)
     m_bStopWorkThread = FALSE;
     /* Preserve config notifications received after DRIVER_OK but before this
      * worker was created. HWInit cleared only the old activation's event. */
+#if defined(VIOGPU_NATIVE_CONTEXT)
+    ResumeDeferredScanoutRefresh();
+#endif
 
     HANDLE threadHandle = NULL;
     NTSTATUS status = PsCreateSystemThread(&threadHandle,
@@ -17522,14 +17976,26 @@ NTSTATUS VioGpuAdapter::ControlInterrupt(_In_ BOOLEAN enableInterrupt)
 
     if (enableInterrupt)
     {
-        if (!m_CtrlQueue.EnableInterrupt() || !m_CursorQueue.EnableInterrupt())
+        PDXGKRNL_INTERFACE dxgkInterface = m_pVioGpuDod->GetDxgkInterface();
+        if (!m_CtrlQueue.IsInitialized() || !m_CursorQueue.IsInitialized() ||
+            dxgkInterface == NULL || dxgkInterface->DxgkCbQueueDpc == NULL)
         {
             m_CtrlQueue.DisableInterrupt();
             m_CursorQueue.DisableInterrupt();
             InterlockedExchange(&m_InterruptDispatchEnabled, FALSE);
             return STATUS_DEVICE_NOT_READY;
         }
+
+        /* FALSE means callbacks are enabled with used buffers already pending,
+         * not a failed queue. Enable both queues, then drain both once after
+         * publishing the ISR gate. The unconditional drain also covers a used
+         * entry arriving after enable_cb's check but before the gate opens;
+         * its interrupt may have been discarded while dispatch was closed. */
+        (VOID)m_CtrlQueue.EnableInterrupt();
+        (VOID)m_CursorQueue.EnableInterrupt();
         InterlockedExchange(&m_InterruptDispatchEnabled, TRUE);
+        InterlockedOr((PLONG)&m_PendingWorks, ISR_REASON_DISPLAY | ISR_REASON_CURSOR);
+        dxgkInterface->DxgkCbQueueDpc(dxgkInterface->DeviceHandle);
         return STATUS_SUCCESS;
     }
 
@@ -17679,16 +18145,50 @@ VOID VioGpuAdapter::RequestScanoutRefresh(void)
     {
         return;
     }
-    /* Called from the vsync DPC. Coalesce pending worker notifications;
-     * the fallback worker submits its transfer/flush asynchronously. */
-    if (InterlockedCompareExchange(&m_ScanoutRefreshRequested, 1, 0) == 0)
+    /* Called from the vsync DPC. Coalesce pending worker notifications,
+     * including ticks while the worker waits for the prior host response. */
+    const LONG alreadyPending = InterlockedCompareExchange(&m_ScanoutRefreshRequested, 1, 0);
+    if (alreadyPending == 0 || flipPending)
     {
         KeSetEvent(&m_ConfigUpdateEvent, IO_NO_INCREMENT, FALSE);
     }
 }
 
+#if defined(VIOGPU_NATIVE_CONTEXT)
+VOID VioGpuAdapter::ResumeDeferredScanoutRefresh(void)
+{
+    if (m_pVioGpuDod != NULL && m_pVioGpuDod->HasNativeAhbPagingTransfers())
+        return;
+    if (InterlockedCompareExchange(&m_ScanoutRefreshRequested, 0, 0) != 0)
+        KeSetEvent(&m_ConfigUpdateEvent, IO_NO_INCREMENT, FALSE);
+}
+#endif
+
 void VioGpuAdapter::RefreshActiveScanout(void)
 {
+#if defined(VIOGPU_NATIVE_CONTEXT)
+    // Serialize the snapshot and host flush with mode bind + PUBLISH_ONLY.
+    // A bind clears the explicit latch before owned publication completes.
+    // This is the display worker, not the native submission dispatcher.
+    // Waiting here also guarantees a pending refresh is not left unwoken.
+    if (m_pVioGpuDod != NULL) m_pVioGpuDod->AcquireFlipApply();
+    struct FlipApplyScope
+    {
+        VioGpuDod *Owner;
+        ~FlipApplyScope() { if (Owner != NULL) Owner->ReleaseFlipApply(); }
+    } flipApplyScope = {m_pVioGpuDod};
+    /* Each AHB paging chunk reacquires the same synchronous queue mutex.
+     * Repeated full-screen refreshes can starve that paging transaction.
+     * Leave the pending bit set BEFORE checking out: the last paging owner
+     * can then wake us even if it exits immediately after this load. Explicit
+     * flips, consumer release work and config changes still run in the worker.
+     * A refresh admitted before a new paging owner may finish normally. */
+    if (m_pVioGpuDod != NULL && m_pVioGpuDod->HasNativeAhbPagingTransfers())
+        return;
+    // Paging detach/unref deliberately does not take FlipApply. Keep the
+    // active identity and both raw refresh commands in one publication.
+    VioGpuDod::NativePublicationScope publication(m_pVioGpuDod, TRUE);
+#endif
     if (InterlockedExchange(&m_ScanoutRefreshRequested, 0) == 0)
     {
         return;
@@ -17710,6 +18210,10 @@ void VioGpuAdapter::RefreshActiveScanout(void)
     }
 
 #if defined(VIOGPU_NATIVE_CONTEXT)
+    // Feature 12 native AHB presentation is explicit (owned snapshot or
+    // direct AHB protocol). A failed bind must never trigger a raw flush
+    // which replaces the previous owned output with an unowned primary.
+    if (nativeAhb && SupportsNativeBlt()) return;
     /* Transport teardown closes this rundown before stopping the worker.  Keep
      * the periodic refresh on the same submission lifetime as WDDM presents so
      * a synchronous Native AHB flush cannot race virtqueue reset. */
@@ -17720,17 +18224,20 @@ void VioGpuAdapter::RefreshActiveScanout(void)
     }
 #endif
 
-    /* The compositor writes the primary in place and never tells us again, so
-     * move what is there now. A Native AHB is retained by Android until the
-     * release event for the prior presentation; its refresh must therefore
-     * wait for the host response instead of queueing another flush against a
-     * still-consumed buffer. */
+    /* The compositor can write the primary in place without another Present.
+     * Keep one periodic command outstanding: otherwise each vsync queues a
+     * full-screen transfer/flush while the host is still copying older ones,
+     * delaying native context creation and paging behind that backlog.
+     * Waiting here leaves the DPC free and coalesces later refresh requests.
+     * Native AHB also needs the host response before reusing its presentation. */
     const BOOLEAN refreshed = nativeAhb
                                   ? m_CtrlQueue.FlushResourceSynchronous(resourceId, width, height, 0, 0, FALSE) ==
                                         VioGpuHostContextConfirmed
                                   : (guestBlob || nativeScanout ||
-                                     m_CtrlQueue.TransferToHost2D(resourceId, 0, width, height, 0, 0)) &&
-                                        m_CtrlQueue.ResFlush(resourceId, width, height, 0, 0, nativeScanout);
+                                     m_CtrlQueue.TransferToHost2DSynchronous(resourceId, 0, width, height, 0, 0) ==
+                                         VioGpuHostContextConfirmed) &&
+                                        m_CtrlQueue.FlushResourceSynchronous(resourceId, width, height, 0, 0, nativeScanout) ==
+                                            VioGpuHostContextConfirmed;
 #if defined(VIOGPU_NATIVE_CONTEXT)
     ReleaseNativeSubmitOperation();
 #endif
@@ -17749,7 +18256,13 @@ void VioGpuAdapter::ThreadWorkRoutine(void)
 
     for (;;)
     {
-        KeWaitForSingleObject(&m_ConfigUpdateEvent, Executive, KernelMode, FALSE, NULL);
+        LARGE_INTEGER refreshRetry = {};
+        PLARGE_INTEGER waitTimeout = NULL;
+#if defined(VIOGPU_NATIVE_CONTEXT)
+        refreshRetry.QuadPart = m_pVioGpuDod->NativeBltRefreshWait();
+        if (refreshRetry.QuadPart != 0) waitTimeout = &refreshRetry;
+#endif
+        KeWaitForSingleObject(&m_ConfigUpdateEvent, Executive, KernelMode, FALSE, waitTimeout);
 
         if (m_bStopWorkThread)
         {
@@ -17759,7 +18272,8 @@ void VioGpuAdapter::ThreadWorkRoutine(void)
         }
 #if defined(VIOGPU_NATIVE_CONTEXT)
         VioGpuWddmApplyPendingFlip(m_pVioGpuDod);
-        if (InterlockedExchange(&m_NativeAhbRefreshRequested, 0) != 0)
+        if (InterlockedExchange(&m_NativeAhbRefreshRequested, 0) != 0 ||
+            m_pVioGpuDod->NativeBltRefreshWait() == -1)
             VioGpuWddmRefreshNativeScanout(m_pVioGpuDod, FALSE);
 #endif
         RefreshActiveScanout();
