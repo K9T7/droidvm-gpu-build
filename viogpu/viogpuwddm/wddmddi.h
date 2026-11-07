@@ -3,6 +3,8 @@
 #include "../viogpudo/driver.h"
 #include "../viogpudo/viogpudo.h"
 #include "../shared/viogpu_wddm_abi.h"
+#include "../shared/viogpu_wddm_scanout.h"
+#include "../shared/viogpu_wddm_scanout_diagnostic.h"
 
 // Select the crosvm Native Context implementation when this header is used by
 // the full graphics miniport. The display-only target leaves it undefined.
@@ -16,9 +18,10 @@ VOID VioGpuWddmBuildInitializationData(_Out_ DRIVER_INITIALIZATION_DATA *initial
 BOOLEAN VioGpuWddmIsRenderOnlyRegistration();
 BOOLEAN VioGpuWddmIsOverlayProbeRegistration();
 BOOLEAN VioGpuWddmIsMpo3Registration();
-BOOLEAN VioGpuWddmIsDirectFlipTrial();
+#if (DXGKDDI_INTERFACE_VERSION >= DXGKDDI_INTERFACE_VERSION_WDDM2_3)
 NTSTATUS APIENTRY VioGpuWddmGetMultiPlaneOverlayCaps(CONST HANDLE hAdapter,
                                                      DXGKARG_GETMULTIPLANEOVERLAYCAPS *args);
+#endif
 VOID VioGpuWddmDrainPresentTransactions(_In_ VioGpuDod *adapter);
 
 struct VIOGPU_WDDM_KMD_DMA_PRIVATE
@@ -67,6 +70,7 @@ enum : UINT
     VioGpuWddmPagingFlagTransferEnd = 1U << 5,
     VioGpuWddmPagingFlagAllocationIdle = 1U << 6,
     VioGpuWddmPagingFlagSoftwareCompleted = 1U << 7,
+    VioGpuWddmPagingFlagHostSurface = 1U << 8,
 };
 
 struct VIOGPU_WDDM_PAGING_DMA_PACKET
@@ -136,6 +140,7 @@ struct VIOGPU_WDDM_ALLOCATION_RANGE
     UINT ResourceId;
     UINT ContextId;
     BOOLEAN Linked;
+    struct VIOGPU_WDDM_ALLOCATION *Allocation;
 };
 
 struct VIOGPU_WDDM_CONTEXT;
@@ -164,6 +169,10 @@ struct VIOGPU_WDDM_ALLOCATION
     UINT ContextId;
     VIOGPU_WDDM_ALLOCATION_INFO PrivateData;
     SIZE_T BackingSize;
+    /* VidMm's reservation is based on the UMD request. Native AHB negotiation
+     * may return a smaller authoritative gralloc extent, but it must never
+     * exceed this reservation. */
+    SIZE_T ApertureReservationSize;
     VIOGPU_WDDM_ALLOCATION_RANGE *ContextRange;
     UINT ResourceId;
     UINT BlobId;
@@ -182,6 +191,11 @@ struct VIOGPU_WDDM_ALLOCATION
     SIZE_T ApertureBasePage;
     PMDL ApertureMdl;
     PVOID ApertureAddress;
+    /* CPU alias of the host-owned Native AHB mapped through the PCI BAR.
+     * This is intentionally separate from ApertureAddress, which remains the
+     * VidMm guest-page mapping used for WDDM bookkeeping and legacy paths. */
+    PVOID NativeAhbAddress;
+    BOOLEAN NativeAhbMapped;
     VIOGPU_WDDM_ALLOCATION_HOST_STATE HostState;
     LONG BoundGeneration;
     ULONGLONG BoundResetGeneration;
@@ -195,6 +209,21 @@ struct VIOGPU_WDDM_ALLOCATION
     UINT Flags;
     UINT RefreshRateNumerator;
     UINT RefreshRateDenominator;
+    /* Zero-copy share key of the creator's native texture (0 when the resource
+     * carries no share). The pixels a scanout needs live in that native
+     * allocation, not in this one. */
+    ULONGLONG ShareKey;
+    UINT ShareStride;
+    /* Set once this native allocation is exported. Every write its owner
+     * renders is counted here from DxgkDdiRender and again when it retires, so
+     * a publish can hand importers "the writes so far" without the owner
+     * waiting for them on the CPU (VIOGPU_WDDM_NATIVE_PUBLISH). */
+    BOOLEAN NativeExported;
+    volatile LONG64 OwnerWritesRendered;
+    volatile LONG64 OwnerWritesRetired;
+    /* A reference to an adapter-owned host surface, never an owned second BO. */
+    BOOLEAN HostSurface;
+    VIOGPU_SCANOUT_BINDING ScanoutBinding;
 };
 
 enum VIOGPU_WDDM_PAGING_TRANSACTION_STATE : LONG
@@ -228,6 +257,9 @@ struct VIOGPU_WDDM_PAGING_TRANSACTION
     LONG ContextGeneration;
     ULONGLONG ResetGeneration;
     BOOLEAN TransferDataComplete;
+    /* VidMm keeps this mapped, page-locked MDL range alive until our fence. */
+    PVOID TransferAddress;
+    ULONGLONG HostResetGeneration;
 };
 
 struct VIOGPU_WDDM_PAGING_PRIVATE
@@ -242,6 +274,7 @@ struct VIOGPU_WDDM_PAGING_PRIVATE
     UINT BatchFenceId;
     UINT BatchNodeOrdinal;
     UINT BatchEngineOrdinal;
+    BOOLEAN BatchDetached;
 };
 
 static_assert(FIELD_OFFSET(VIOGPU_WDDM_PAGING_PRIVATE, Header) == 0,
@@ -269,6 +302,8 @@ struct VIOGPU_WDDM_DEVICE
     VioGpuDod *Adapter;
     HANDLE RuntimeDevice;
     volatile LONG ReferenceState;
+    KSPIN_LOCK DomainLock;
+    LIST_ENTRY NativeDomains;
 };
 
 enum VIOGPU_WDDM_CONTEXT_TYPE : LONG
@@ -295,6 +330,7 @@ struct VIOGPU_WDDM_CONTEXT
     EX_RUNDOWN_REF Operations;
     BOOLEAN OperationsRundownCompleted;
     KSPIN_LOCK SubmissionLock;
+    KMUTEX ImportSubmitMutex;
     volatile LONG SubmissionReferences;
     BOOLEAN SubmissionClosing;
     KEVENT SubmissionProgressEvent;
@@ -304,6 +340,9 @@ struct VIOGPU_WDDM_CONTEXT
     VIOGPU_WDDM_CONTEXT_FENCE_ENTRY UmdFences[VioGpuWddmContextFenceTrackerCapacity];
     volatile LONG SubmittedUmdFence;
     volatile LONG CompletedUmdFence;
+    /* Sticky after unconfirmed host use. Clearing a software fence tracker
+     * cannot establish GPU retirement for a shared-domain child. */
+    volatile LONG UnconfirmedHostUse;
     VIOGPU_WDDM_DEVICE *Device;
     HANDLE RuntimeContext;
     VIOGPU_WDDM_CONTEXT_TYPE Type;
@@ -311,6 +350,20 @@ struct VIOGPU_WDDM_CONTEXT
     VioGpuDod *DeferredAdapter;
     UINT NodeOrdinal;
     UINT EngineAffinity;
+    /* DomainLink/Children/Closing/identity are protected by Device->DomainLock.
+     * A child owns one reference until all of its scheduler work has drained.
+     * The owner's inline registration preserves allocation-deferred teardown. */
+    LIST_ENTRY DomainLink;
+    VIOGPU_WDDM_CONTEXT *DomainOwner;
+    ULONG DomainChildren;
+    BOOLEAN DomainClosing;
+    BOOLEAN DomainPublished;
+    /* Monotonic, mutually exclusive domain uses, under Device->DomainLock.
+     * Native sharing retains its existing single-context ordering contract. */
+    BOOLEAN DomainExternalUse;
+    BOOLEAN DomainEverShared;
+    UINT DomainContextId;
+    ULONGLONG DomainResetGeneration;
     VIOGPU_NATIVE_CONTEXT_REGISTRATION NativeContext;
 };
 
@@ -391,6 +444,8 @@ enum VIOGPU_WDDM_PRESENT_EXECUTION_STAGE : DWORD
     VioGpuWddmPresentExecuteSubmissionOperation = 20,
     VioGpuWddmPresentExecuteTransactionRetire = 21,
     VioGpuWddmPresentExecuteStateTransition = 22,
+    VioGpuWddmPresentExecuteHostSurfaceProtocol = 23,
+    VioGpuWddmPresentExecuteScanoutProfile = 24,
     VioGpuWddmPresentExecuteComplete = 0x0FFF,
 };
 
@@ -445,6 +500,8 @@ struct VIOGPU_WDDM_SUBMISSION_REFERENCE
     UINT AllocationIndex;
     UINT Flags;
     ULONGLONG AllocationOffset;
+    /* Counted in the exported allocation's OwnerWritesRendered until retire. */
+    BOOLEAN OwnerWriteCounted;
     ULONGLONG Length;
     UINT PatchOffset;
     UINT Reserved;
@@ -465,6 +522,7 @@ enum VIOGPU_WDDM_SUBMISSION_STATE : LONG
     VioGpuWddmSubmissionQuarantined,
 };
 
+struct VIOGPU_WDDM_SUBMISSION_IMPORT;
 struct VIOGPU_WDDM_SUBMISSION
 {
     ULONG Signature;
@@ -494,7 +552,45 @@ struct VIOGPU_WDDM_SUBMISSION
     BOOLEAN FullyPrepatched;
     UINT AllocationCount;
     VIOGPU_WDDM_SUBMISSION_REFERENCE *References;
+    UINT ImportCount;
+    VIOGPU_WDDM_SUBMISSION_IMPORT *Imports;
+    LIST_ENTRY ImportWaitLink;
+    BOOLEAN ImportWaiting;
+    BOOLEAN ImportsAdmitted;
+    BOOLEAN ImportsGpuRetired;
+    BOOLEAN ImportsHostIssued;
+    UINT HostCommandStreamSize;
+    /* QPC stamps of a submission that writes a HostSurface, whose flip waits
+     * for it: DxgkDdiRender, SubmitCommand, host issue. Zero otherwise. */
+    LONGLONG WriterRenderTicks;
+    LONGLONG WriterEngineTicks;
+    LONGLONG WriterIssueTicks;
 };
+
+struct VIOGPU_WDDM_SUBMISSION_IMPORT
+{
+    VIOGPU_WDDM_SUBMISSION *Submission;
+    VIOGPU_WDDM_IMPORTED_REFERENCE Reference;
+    PVOID Share;
+    PVOID Import;
+    VIOGPU_WDDM_ALLOCATION *OwnerAllocation;
+    /* Immutable publish boundary captured while this import is pinned. A
+     * later publish must not make an existing submission wait for future work. */
+    LONG64 RequiredOwnerWrites;
+    /* Counted in the share's PendingSurfaceWriters from Render until retire. */
+    BOOLEAN PendingWriterCounted;
+    /* Submitted write obligation; access lock serializes claim with display. */
+    BOOLEAN SubmittedWriterCounted;
+    BOOLEAN PendingUserCounted;
+    /* Embedded nonpaged ownership links. They are linked only while the
+     * corresponding counted flag is true and while the parent submission is
+     * pinned. */
+    LIST_ENTRY PendingUserOwnerLink;
+    LIST_ENTRY PendingWriterOwnerLink;
+};
+
+VOID VioGpuWddmWakeNativeImportWaiters(VioGpuDod *adapter);
+BOOLEAN VioGpuWddmDrainNativeImportWorkers(void);
 
 struct VIOGPU_WDDM_OPEN_ALLOCATION
 {

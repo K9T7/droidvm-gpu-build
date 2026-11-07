@@ -44,6 +44,8 @@ extern "C"
 extern VirtIOSystemOps VioGpuSystemOps;
 
 #define VIRTIO_GPU_EVENT_DISPLAY (1 << 0)
+#define VIRTIO_GPU_EVENT_NATIVE_AHB_REFRESH (1 << 1)
+#define VIRTIO_GPU_EVENT_NATIVE_SCANOUT_PROFILE (1U << 2)
 
 enum virtio_gpu_formats
 {
@@ -162,6 +164,48 @@ typedef struct virtio_gpu_resource_create_blob
 } GPU_CMD_RESOURCE_CREATE_BLOB, *PGPU_CMD_RESOURCE_CREATE_BLOB;
 #pragma pack()
 
+/* Private command used only after VIRTIO_GPU_F_NATIVE_AHB_V2 negotiation.
+ * Its dedicated opcode keeps extent and format metadata out of standard
+ * RESOURCE_CREATE_BLOB fields.  `size` covers version through flags. */
+#pragma pack(1)
+typedef struct virtio_gpu_resource_create_native_ahb
+{
+    GPU_CTRL_HDR hdr;
+    ULONG resource_id;
+    ULONG version;
+    ULONG size;
+    ULONG width;
+    ULONG height;
+    ULONG fourcc;
+    ULONG flags;
+} GPU_CMD_RESOURCE_CREATE_NATIVE_AHB, *PGPU_CMD_RESOURCE_CREATE_NATIVE_AHB;
+#pragma pack()
+
+/* Feature 8: independent publication/release observation, never a renderer
+ * fence. WAIT may remain pending while other buffers are presented. */
+#pragma pack(1)
+typedef struct virtio_gpu_native_ahb_operation
+{
+    GPU_CTRL_HDR hdr;
+    ULONG resource_id;
+    ULONG reserved;
+    ULONGLONG sequence;
+} GPU_NATIVE_AHB_OPERATION, *PGPU_NATIVE_AHB_OPERATION;
+#pragma pack()
+
+/* Feature 9: explicit preservation transfers, never part of Present. */
+#pragma pack(1)
+typedef struct virtio_gpu_native_ahb_paging
+{
+    GPU_CTRL_HDR hdr;
+    ULONG resource_id;
+    ULONG operation;
+    ULONGLONG offset;
+    ULONG length;
+    ULONG pattern;
+} GPU_NATIVE_AHB_PAGING, *PGPU_NATIVE_AHB_PAGING;
+#pragma pack()
+
 /* VIRTIO_GPU_CMD_SET_SCANOUT_BLOB. Layout is independent of the crop rectangle. */
 #pragma pack(1)
 typedef struct virtio_gpu_set_scanout_blob
@@ -211,6 +255,28 @@ typedef struct virtio_gpu_resp_map_info
 } GPU_RESP_MAP_INFO, *PGPU_RESP_MAP_INFO;
 #pragma pack()
 
+/* Private CREATE_BLOB response used by the Native AHB opt-in.  The host owns
+ * the gralloc allocation, so the guest must consume its authenticated stride
+ * and allocation extent instead of deriving them from width * 4. */
+#pragma pack(1)
+typedef struct virtio_gpu_resp_native_ahb
+{
+    GPU_CTRL_HDR hdr;
+    ULONG version;
+    ULONG size;
+    ULONGLONG buffer_id;
+    ULONGLONG allocation_size;
+    ULONGLONG modifier;
+    ULONGLONG plane_offset;
+    ULONG plane_stride;
+    ULONG width;
+    ULONG height;
+    ULONG fourcc;
+    ULONG plane_count;
+    ULONG layout_flags;
+} GPU_RESP_NATIVE_AHB, *PGPU_RESP_NATIVE_AHB;
+#pragma pack()
+
 /* VIRTIO_GPU_CMD_RESOURCE_UNMAP_BLOB */
 #pragma pack(1)
 typedef struct virtio_gpu_resource_unmap_blob
@@ -225,9 +291,24 @@ static_assert(sizeof(GPU_CTRL_HDR) == 24, "virtio-gpu control header wire size")
 static_assert(sizeof(GPU_CMD_SUBMIT_3D) == 32, "virtio-gpu submit wire size");
 static_assert(sizeof(GPU_CMD_CTX_CREATE) == 96, "virtio-gpu context create wire size");
 static_assert(sizeof(GPU_CMD_RESOURCE_CREATE_BLOB) == 56, "virtio-gpu blob create wire size");
+static_assert(sizeof(GPU_CMD_RESOURCE_CREATE_NATIVE_AHB) == VIRTIO_GPU_NATIVE_AHB_REQUEST_WIRE_SIZE,
+              "virtio-gpu native AHB request wire size");
 static_assert(sizeof(GPU_CMD_SET_SCANOUT_BLOB) == 96, "virtio-gpu scanout blob wire size");
 static_assert(sizeof(GPU_CMD_RESOURCE_MAP_BLOB) == 40, "virtio-gpu blob map wire size");
 static_assert(sizeof(GPU_RESP_MAP_INFO) == 32, "virtio-gpu blob map response wire size");
+static_assert(sizeof(GPU_RESP_NATIVE_AHB) == VIRTIO_GPU_NATIVE_AHB_RESPONSE_WIRE_SIZE,
+              "virtio-gpu native AHB response wire size");
+static_assert(sizeof(GPU_NATIVE_AHB_OPERATION) == VIRTIO_GPU_NATIVE_AHB_OPERATION_WIRE_SIZE,
+              "virtio-gpu native AHB operation wire size");
+static_assert(sizeof(GPU_NATIVE_AHB_PAGING) == VIRTIO_GPU_NATIVE_AHB_PAGING_WIRE_SIZE,
+              "virtio-gpu native AHB paging wire size");
+static_assert(FIELD_OFFSET(GPU_NATIVE_AHB_PAGING, offset) == 32 &&
+              FIELD_OFFSET(GPU_NATIVE_AHB_PAGING, length) == 40,
+              "virtio-gpu native AHB paging offsets");
+static_assert(FIELD_OFFSET(GPU_NATIVE_AHB_OPERATION, resource_id) == 24,
+              "virtio-gpu native AHB operation resource offset");
+static_assert(FIELD_OFFSET(GPU_NATIVE_AHB_OPERATION, sequence) == 32,
+              "virtio-gpu native AHB operation sequence offset");
 static_assert(sizeof(GPU_CMD_RESOURCE_UNMAP_BLOB) == 32, "virtio-gpu blob unmap wire size");
 
 #pragma pack(1)
@@ -248,6 +329,18 @@ typedef struct virtio_gpu_resource_unref
     ULONG padding;
 } GPU_RES_UNREF, *PGPU_RES_UNREF;
 #pragma pack()
+
+/* VIRTIO_GPU_CMD_CTX_ATTACH_RESOURCE / VIRTIO_GPU_CMD_CTX_DETACH_RESOURCE:
+ * hdr.ctx_id names the context gaining or losing access to resource_id. */
+#pragma pack(1)
+typedef struct virtio_gpu_ctx_resource
+{
+    GPU_CTRL_HDR hdr;
+    ULONG resource_id;
+    ULONG padding;
+} GPU_CTX_RESOURCE, *PGPU_CTX_RESOURCE;
+#pragma pack()
+static_assert(sizeof(GPU_CTX_RESOURCE) == 32, "virtio-gpu context resource attach wire size");
 
 /* VIRTIO_GPU_CMD_RESOURCE_CREATE_2D: create a 2d resource with a format */
 #pragma pack(1)

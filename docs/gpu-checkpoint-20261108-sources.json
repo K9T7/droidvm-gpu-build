@@ -1,0 +1,789 @@
+[
+  {
+    "path": "VirtIO/.clang-format",
+    "mode": "100644",
+    "bytes": 2903,
+    "sha256": "3e0fb47d448f0f5585e79a384c85d0ba40581ea6214ccfa41e5fd9ce03edfb0b"
+  },
+  {
+    "path": "VirtIO/LICENSE",
+    "mode": "100644",
+    "bytes": 1536,
+    "sha256": "5b1e464508bf9cef1016bc67b3619b785b87e73fed56e6110bca846a42427724"
+  },
+  {
+    "path": "VirtIO/VirtIO.h",
+    "mode": "100644",
+    "bytes": 3698,
+    "sha256": "be3e2c293a797f7f8345eeb0a81b0be418dd03979ab457e154ed0d0ca028cd68"
+  },
+  {
+    "path": "VirtIO/VirtIOPCICommon.c",
+    "mode": "100644",
+    "bytes": 11925,
+    "sha256": "814a79d233cb0d446068816b55293a49e7d5d4518ad6b4723062f9975de1c2ab"
+  },
+  {
+    "path": "VirtIO/VirtIOPCILegacy.c",
+    "mode": "100644",
+    "bytes": 10743,
+    "sha256": "3b550d04c879bdd1cc75112167a1f0637ea065a7e2f8d5e92e3d022115e06718"
+  },
+  {
+    "path": "VirtIO/VirtIOPCIModern.c",
+    "mode": "100644",
+    "bytes": 21517,
+    "sha256": "a461abce0bd4b5206ab1e880d90c1b387e3e8045a00ee409f909b6aed00a3033"
+  },
+  {
+    "path": "VirtIO/VirtIORing-Packed.c",
+    "mode": "100644",
+    "bytes": 22239,
+    "sha256": "15595c7d4438a898b47b2923c060933e53e618d8db758479f1754259143d4c77"
+  },
+  {
+    "path": "VirtIO/VirtIORing.c",
+    "mode": "100644",
+    "bytes": 19550,
+    "sha256": "361839cbf31461a58070c1a08c51e061c4a3227cfbf1f52f772f8f2803109dc4"
+  },
+  {
+    "path": "VirtIO/VirtioLib.sln",
+    "mode": "100644",
+    "bytes": 3825,
+    "sha256": "9c33b62cba7b51911b00cd9cc4491014d31ab6b711e3aabdb85324649f0fd10b"
+  },
+  {
+    "path": "VirtIO/VirtioLib.vcxproj",
+    "mode": "100644",
+    "bytes": 6648,
+    "sha256": "f7f76a101263872c3abaf3026730e0c8d3f90107e3066bc66101d83da7412c45"
+  },
+  {
+    "path": "VirtIO/VirtioLib.vcxproj.filters",
+    "mode": "100644",
+    "bytes": 2236,
+    "sha256": "ead18419753f06021a7f6a97bdc761f799b9c585b340ee0a22f277f0e1784ae9"
+  },
+  {
+    "path": "VirtIO/WDF/Callbacks.c",
+    "mode": "100644",
+    "bytes": 7057,
+    "sha256": "6f28abd2218ddbe7bd5ee9fae219d1f5e387cdd9901e1deda4833ccfa0434b84"
+  },
+  {
+    "path": "VirtIO/WDF/Dma.c",
+    "mode": "100644",
+    "bytes": 17671,
+    "sha256": "d79e221eb334c50dbbec4e0a132d222c08514cdf3098813c16cbbf986052acb1"
+  },
+  {
+    "path": "VirtIO/WDF/LICENSE",
+    "mode": "100644",
+    "bytes": 1477,
+    "sha256": "f29053f48dcac1f6f5e4722f1fe9ca62807d88b03b70e4fe2819dbf1df018b04"
+  },
+  {
+    "path": "VirtIO/WDF/MemPortIO.c",
+    "mode": "100644",
+    "bytes": 3220,
+    "sha256": "38fc1030215c606f7b289f03e7623aea0983353b6dcab9842d1574542f64acf1"
+  },
+  {
+    "path": "VirtIO/WDF/PCI.c",
+    "mode": "100644",
+    "bytes": 6602,
+    "sha256": "ed66e7c1e637633ff77f3c5e957235c2138d22a96a72c36be0ab23a0dd84acb6"
+  },
+  {
+    "path": "VirtIO/WDF/VirtIOWdf.c",
+    "mode": "100644",
+    "bytes": 10949,
+    "sha256": "bb5248f76295d32586f18da58d2909d9edf6c9c50fab42295676271b3ed142e9"
+  },
+  {
+    "path": "VirtIO/WDF/VirtIOWdf.h",
+    "mode": "100644",
+    "bytes": 10140,
+    "sha256": "f1d93010d4a62f1d0df6261e90f2f166fd83d42fa173686b2f97e4b4d10bb90e"
+  },
+  {
+    "path": "VirtIO/WDF/VirtioLib-WDF.vcxproj",
+    "mode": "100644",
+    "bytes": 6764,
+    "sha256": "344b3a49c2688c8d91e464fe8768ffdd1fd9f0d4dfccc786413d9d12c512bb14"
+  },
+  {
+    "path": "VirtIO/WDF/VirtioLib-WDF.vcxproj.filters",
+    "mode": "100644",
+    "bytes": 1499,
+    "sha256": "172612d2d452f975e2f69e42523ac8723c790bb4e65449f19daf3d7a55d4807d"
+  },
+  {
+    "path": "VirtIO/WDF/clean.bat",
+    "mode": "100644",
+    "bytes": 37,
+    "sha256": "b40dbb89253434a22134f8fc1565f3c47b82314ad84ff7f167b351046e8ff5b8"
+  },
+  {
+    "path": "VirtIO/WDF/private.h",
+    "mode": "100644",
+    "bytes": 3642,
+    "sha256": "a0928cb8ea193a0fe5ae66a7ebd05accdd36cbb12d0cc663fcefe4765344d6cd"
+  },
+  {
+    "path": "VirtIO/buildAll.bat",
+    "mode": "100644",
+    "bytes": 178,
+    "sha256": "b3c548e19daefdaca7603470017e91f82992e3e586ae5267c97302972d640eff"
+  },
+  {
+    "path": "VirtIO/clean.bat",
+    "mode": "100644",
+    "bytes": 769,
+    "sha256": "6bc2856c4a591f663ec18607e1722858f4bb8a3d188d27f1c2ba733b37002935"
+  },
+  {
+    "path": "VirtIO/kdebugprint.h",
+    "mode": "100644",
+    "bytes": 595,
+    "sha256": "dba05d1c27d9d86c6a490903b45b0a2ded6ad3e12058038c9bd74be2f03fedd2"
+  },
+  {
+    "path": "VirtIO/linux/types.h",
+    "mode": "100644",
+    "bytes": 408,
+    "sha256": "d8c58325a1e0eda6e48a1f9c85e2ee37bcfad93ef787cf6d56b1ef5ed22f2d9d"
+  },
+  {
+    "path": "VirtIO/linux/virtio_config.h",
+    "mode": "100644",
+    "bytes": 3589,
+    "sha256": "b7c183b7c354f49299283b40f3c713cef4dd56d901c540522faab6077bc697e3"
+  },
+  {
+    "path": "VirtIO/linux/virtio_types.h",
+    "mode": "100644",
+    "bytes": 2141,
+    "sha256": "8553c2bbcd3479026d5d19aca008874acf940e78ed20892e2742599dcf66d928"
+  },
+  {
+    "path": "VirtIO/osdep.h",
+    "mode": "100644",
+    "bytes": 793,
+    "sha256": "fe63d10caf9ad18c8b89a27ee5c2a1822da58bfae65b56fb451278acac617b57"
+  },
+  {
+    "path": "VirtIO/virtio_pci.h",
+    "mode": "100644",
+    "bytes": 16246,
+    "sha256": "31d85d6ba24957c9f5dff2e36ec0fc5026f9163b9138479a9c8e56c4cf596e4e"
+  },
+  {
+    "path": "VirtIO/virtio_pci_common.h",
+    "mode": "100644",
+    "bytes": 4239,
+    "sha256": "74861c644ea015e925553994f44c6621dd57c982073f00e8541a4099e73d6569"
+  },
+  {
+    "path": "VirtIO/virtio_ring.h",
+    "mode": "100644",
+    "bytes": 2575,
+    "sha256": "761059069099b1db929c3523622d3f43b24eaf421ec3daa726c47af17470b2ff"
+  },
+  {
+    "path": "VirtIO/windows/virtio_ring_allocation.h",
+    "mode": "100644",
+    "bytes": 957,
+    "sha256": "7984931aebff88ef99824aa580a3b26d9ea85630a2f5c3391f8bc72f88c8234d"
+  },
+  {
+    "path": "build/Driver.Common.props",
+    "mode": "100644",
+    "bytes": 4463,
+    "sha256": "41cdef75ec9a18f94e5454276571f6a59433688d754683f2e93a69370374efa3"
+  },
+  {
+    "path": "build/Driver.Common.targets",
+    "mode": "100644",
+    "bytes": 5447,
+    "sha256": "79432795e82ad7267e07cf772f5a043eb1f3de77f2eb3b769db81b02f81a2db0"
+  },
+  {
+    "path": "build/Driver.Initial.props",
+    "mode": "100644",
+    "bytes": 1354,
+    "sha256": "31bf5b3b181198959cdfd4814f75e72f80d8c6fe40770579621b0b0c5d52ddaf"
+  },
+  {
+    "path": "build/Driver.PackOne.targets",
+    "mode": "100644",
+    "bytes": 7265,
+    "sha256": "a08cc1f92f9e9555bfea457b87de3029a77b791fd6486546156d547021cdfac2"
+  },
+  {
+    "path": "build/Driver.Platform.props",
+    "mode": "100644",
+    "bytes": 1571,
+    "sha256": "641b9e4e8489909c671bfd3afb3c8408b9276dedfd33a22bcf56935384862292"
+  },
+  {
+    "path": "build/Driver.RHEL.props",
+    "mode": "100644",
+    "bytes": 5520,
+    "sha256": "e4a7bb3e2c607e950ca0bf447734e3aab49dbf308572d5efa69aa1b2475a7ae6"
+  },
+  {
+    "path": "build/Driver.VZ.props",
+    "mode": "100644",
+    "bytes": 6933,
+    "sha256": "ce59c6a93f91cb7c94546c8270f4e507b8b4247c9db2691a2c6d69bf70deabb1"
+  },
+  {
+    "path": "build/Driver.Vendor.props",
+    "mode": "100644",
+    "bytes": 2410,
+    "sha256": "8ac481ab3fcd055311266b95e0181b8d4f61a5355c3a15909d93c7cb6e5df77f"
+  },
+  {
+    "path": "build/SetVsEnv.bat",
+    "mode": "100644",
+    "bytes": 1285,
+    "sha256": "4d2ed044070135a1ac8b7db437ad0ceef2e195e473fffa420e451b6de0269ff3"
+  },
+  {
+    "path": "build/VirtIOTestCert.cer",
+    "mode": "100644",
+    "bytes": 798,
+    "sha256": "522be7faa70ff4f663ad528fe726d2bd3c59ba479d70e22f6d3c9b9655ae6899"
+  },
+  {
+    "path": "build/VirtIOTestCert.pfx",
+    "mode": "100644",
+    "bytes": 2590,
+    "sha256": "531d6ca672ee4b339bc75e530fdd2f46ad4bc3ed3460b8909d0722a7429e0e6c"
+  },
+  {
+    "path": "build/build.bat",
+    "mode": "100644",
+    "bytes": 10514,
+    "sha256": "d9fc3f319e6d8082198b70e61a586063eab0f3bd3adce8aac9596d3b85cb165f"
+  },
+  {
+    "path": "build/clean.bat",
+    "mode": "100644",
+    "bytes": 1420,
+    "sha256": "c86f02e2b21e6805602bb0f2504a90eb7deef23552c309823d26eb0da4dd65a6"
+  },
+  {
+    "path": "build/makeLegacyDVLs.bat",
+    "mode": "100644",
+    "bytes": 3497,
+    "sha256": "5a1e39b53a3f3089cbc723e65862845e2fa0f9107505a9d790e58c6421c507d5"
+  },
+  {
+    "path": "build/prebuild_x86_libs.bat",
+    "mode": "100644",
+    "bytes": 1454,
+    "sha256": "992fea5be6fc58e99844666b4a592706df0dd41fa5349e3eaaa0144ce580dd99"
+  },
+  {
+    "path": "build/readme_msbuild.txt",
+    "mode": "100644",
+    "bytes": 1112,
+    "sha256": "86703092b624df2ac2575f81f3d9c8a5a1b51a805d7ed3976601184d47250a72"
+  },
+  {
+    "path": "build/rhel.ver",
+    "mode": "100644",
+    "bytes": 2714,
+    "sha256": "e73bef8534a73c77f2f8229ac0181a3fb37bd8c561e351ea5d8dce5b5a8d292f"
+  },
+  {
+    "path": "build/signAll.bat",
+    "mode": "100644",
+    "bytes": 747,
+    "sha256": "5b0d5a3b45b8f77d2dc29797e34e74926b698609aed42032a2fdaeadfbdcbc5a"
+  },
+  {
+    "path": "build/vendor.ver",
+    "mode": "100644",
+    "bytes": 3583,
+    "sha256": "4574c06e06f6e73a06dfe5e018c44ad44475271b0dcc3f755dbac2dbe78620cc"
+  },
+  {
+    "path": "build/vz.ver",
+    "mode": "100644",
+    "bytes": 3069,
+    "sha256": "91e59c5e8f3a4c7b38a08b883415f934c4bf6afde9783efbbda6234052c8dd29"
+  },
+  {
+    "path": "frozen-source-receipt.json",
+    "mode": "100644",
+    "bytes": 21022,
+    "sha256": "a380ec950fc8d6b0c0d9b9b0bce8012ebb479867a0012671718bd1d33be28044"
+  },
+  {
+    "path": "viogpu/common/activation_trace.h",
+    "mode": "100644",
+    "bytes": 3938,
+    "sha256": "c174a00146c3bc4616ab24b9ec19dcaccc895ed555d4464760d40895bbbdf641"
+  },
+  {
+    "path": "viogpu/common/baseobj.cpp",
+    "mode": "100644",
+    "bytes": 1535,
+    "sha256": "a81680ed606217d526d8235018fb034245a12f6cdf121a09f7130d2701130159"
+  },
+  {
+    "path": "viogpu/common/baseobj.h",
+    "mode": "100644",
+    "bytes": 718,
+    "sha256": "4dbc0538c11703e4a6475841ac5e892252982eae21860599ea1d99a4324c7c19"
+  },
+  {
+    "path": "viogpu/common/bitops.cpp",
+    "mode": "100644",
+    "bytes": 6907,
+    "sha256": "567e0ea31bdfbda130c3c3e86bcccd5cdd1e53a9e1f8d394d2291b8a5cea4b9a"
+  },
+  {
+    "path": "viogpu/common/bitops.h",
+    "mode": "100644",
+    "bytes": 728,
+    "sha256": "9e1d0770fb6b9b9023098ae20c4014f8a71aec0f47c732cf6f607b48c52ba608"
+  },
+  {
+    "path": "viogpu/common/child_descriptor.h",
+    "mode": "100644",
+    "bytes": 3072,
+    "sha256": "20d3a01bdd84dd56898cee1a435c2976073094da9a252e8c1f1de79c93df1527"
+  },
+  {
+    "path": "viogpu/common/display_timing.h",
+    "mode": "100644",
+    "bytes": 14111,
+    "sha256": "de767ba8f165a420b105c8bfcc53785fc4892a897ac3775d2ad97a5b4632bc6a"
+  },
+  {
+    "path": "viogpu/common/edid.cpp",
+    "mode": "100644",
+    "bytes": 6509,
+    "sha256": "a9858b3f01dcff71e16e4d37672f2c71950d19b589d4ced25b3e96879cedd291"
+  },
+  {
+    "path": "viogpu/common/edid.h",
+    "mode": "100644",
+    "bytes": 6108,
+    "sha256": "4c0423a0aa59eabbc7163e450d6bf29a9dc76fb771acf7a3272a1456ef4b1770"
+  },
+  {
+    "path": "viogpu/common/edid_hdr.h",
+    "mode": "100644",
+    "bytes": 4101,
+    "sha256": "410a11d6f7184fe846bb34337a44de3af0ef6aceeef0c7a92b5d02164502ea05"
+  },
+  {
+    "path": "viogpu/common/fence_publication.h",
+    "mode": "100644",
+    "bytes": 1662,
+    "sha256": "e26a7a3993bbec6832e4a9f17ee61943cb419121543f8d8d5aee1b9fc9f9f77a"
+  },
+  {
+    "path": "viogpu/common/helper.h",
+    "mode": "100644",
+    "bytes": 3901,
+    "sha256": "14cae4750a37e49f0a00a4e341e413efce67383a157848922083ff18cf67019f"
+  },
+  {
+    "path": "viogpu/common/mmio_flip.h",
+    "mode": "100644",
+    "bytes": 10630,
+    "sha256": "5ca819dee76f4ce87be6c01596e0b0d4031280c45cdb9bec503ce031b9cad3e0"
+  },
+  {
+    "path": "viogpu/common/native_timing.h",
+    "mode": "100644",
+    "bytes": 5979,
+    "sha256": "0c1e50d2aee05442baaf99943e1e3c89ca37e818f2d877a3f76a6d82d5a31a7c"
+  },
+  {
+    "path": "viogpu/common/vblank_cadence.h",
+    "mode": "100644",
+    "bytes": 2137,
+    "sha256": "1c80f2665f2961de5ad0549f8a003d572a744fa0b581c7a4dcd9eb1100cdb6af"
+  },
+  {
+    "path": "viogpu/common/viogpu.h",
+    "mode": "100644",
+    "bytes": 14604,
+    "sha256": "46af57bf1b41a4d075209e9f6b10989b9a8db25ff69aad13a6cf6798a8176abf"
+  },
+  {
+    "path": "viogpu/common/viogpu_3d_wire.h",
+    "mode": "100644",
+    "bytes": 28060,
+    "sha256": "6ebaf904789385d6bb44fc1879164c84d40d8cc2d21057fbd1aa6737129b1cfb"
+  },
+  {
+    "path": "viogpu/common/viogpu_idr.cpp",
+    "mode": "100644",
+    "bytes": 4259,
+    "sha256": "d6ce0ed2f41c6ac4c368a9b1b2764e1d475912cb4e001779389917fa0e899682"
+  },
+  {
+    "path": "viogpu/common/viogpu_idr.h",
+    "mode": "100644",
+    "bytes": 2043,
+    "sha256": "4e2ccebaba1e15abc108cf02ac4eb37d2d795683a62e76fddb37872bd1b11cf2"
+  },
+  {
+    "path": "viogpu/common/viogpu_native_ahb_access.h",
+    "mode": "100644",
+    "bytes": 1732,
+    "sha256": "538c10eafc06a840f7308c00a48d4e2f8b15c218fdeb08fc7cd24cd6226a585d"
+  },
+  {
+    "path": "viogpu/common/viogpu_native_ahb_format.h",
+    "mode": "100644",
+    "bytes": 3001,
+    "sha256": "cc35c70d7fcc6ef64802ba42ab28bcd539bb2088a9148b320bcc6ea13a9622eb"
+  },
+  {
+    "path": "viogpu/common/viogpu_native_blt_validate.h",
+    "mode": "100644",
+    "bytes": 3802,
+    "sha256": "8949ec49eb59b3abc05b859a51972a5ffecf64c3146c2a9f6300f224b6b1bb99"
+  },
+  {
+    "path": "viogpu/common/viogpu_native_blt_wire.h",
+    "mode": "100644",
+    "bytes": 3206,
+    "sha256": "41b9a7f6b232c68f67ae3d0ef8d6aa01bea04ace9b347ed288d28cef0cc6669c"
+  },
+  {
+    "path": "viogpu/common/viogpu_native_diagnostic_mode.h",
+    "mode": "100644",
+    "bytes": 6262,
+    "sha256": "4c4390ae82fb1a316a5aaeda2b4e51faecab347ad2fc93748843cee0a46ff4c0"
+  },
+  {
+    "path": "viogpu/common/viogpu_native_mode_policy.h",
+    "mode": "100644",
+    "bytes": 519,
+    "sha256": "a17b0976f4acd6140abe4119483269291a3fa265f35ebfcdb6ccd722a0e63915"
+  },
+  {
+    "path": "viogpu/common/viogpu_native_scanout_mode.h",
+    "mode": "100644",
+    "bytes": 1121,
+    "sha256": "7ca239132eeafd5d7839f9d3277cf96f406aa98d2d03898ed5d11c6fdbc3244b"
+  },
+  {
+    "path": "viogpu/common/viogpu_native_surface_policy.h",
+    "mode": "100644",
+    "bytes": 2245,
+    "sha256": "d4e7d8fa8583889252c23f0fae56a6ee556efca43b05c2eca03b742f2b1b92b2"
+  },
+  {
+    "path": "viogpu/common/viogpu_pci.cpp",
+    "mode": "100644",
+    "bytes": 31432,
+    "sha256": "364f62dc9da6d5fe5a95c07fb85c38cf6a68530d9dbb0ea00b6149f9f74ee31b"
+  },
+  {
+    "path": "viogpu/common/viogpu_pci.h",
+    "mode": "100644",
+    "bytes": 4229,
+    "sha256": "55e88dca2dca99a3eca8934df54580ae6c404e1cd1b90ab7b99ae6afa2739a06"
+  },
+  {
+    "path": "viogpu/common/viogpu_primary_scanout.h",
+    "mode": "100644",
+    "bytes": 1038,
+    "sha256": "57824a06be059bc8335abbf3af87b602edc63f1dc0f527918f4ac110017b7f4c"
+  },
+  {
+    "path": "viogpu/common/viogpu_queue.cpp",
+    "mode": "100644",
+    "bytes": 184958,
+    "sha256": "346684c27ac244dc6b73175fc5053fc8f8b51b45eb0cc4b6d9cb0b6c35a67e4f"
+  },
+  {
+    "path": "viogpu/common/viogpu_queue.h",
+    "mode": "100644",
+    "bytes": 40475,
+    "sha256": "d38a0b4b9cb9056737fcfaed8f1f9c5019149cf16388221f3c28fe4eac0b9a6d"
+  },
+  {
+    "path": "viogpu/common/viogpu_scanout_geometry_wire.h",
+    "mode": "100644",
+    "bytes": 4798,
+    "sha256": "4c84716cc87b9472a44df978b549b23986f95a58d2ef0452f5e09fdb840ccdee"
+  },
+  {
+    "path": "viogpu/shared/log.cpp",
+    "mode": "100644",
+    "bytes": 1349,
+    "sha256": "9596de60cf43df4fab1f716fd018ce0c6cd3b00554b05a8a93a430f926b449c2"
+  },
+  {
+    "path": "viogpu/shared/log.h",
+    "mode": "100644",
+    "bytes": 140,
+    "sha256": "88eac5380508df53e8842e95f1df4ec89d5bd30cbe80e16a06d6b3b4ef134c25"
+  },
+  {
+    "path": "viogpu/shared/pipe.cpp",
+    "mode": "100644",
+    "bytes": 8203,
+    "sha256": "7bcd7a01ea65f1794f84405a043494cd4f9ab988e0aecbdee422bc024884b707"
+  },
+  {
+    "path": "viogpu/shared/pipe.h",
+    "mode": "100644",
+    "bytes": 1510,
+    "sha256": "1f3fe69a07df69cdd6b84188d138c1147669ce90f86b2b4203112f04603c53e7"
+  },
+  {
+    "path": "viogpu/shared/viogpu_adapter_identity.h",
+    "mode": "100644",
+    "bytes": 2129,
+    "sha256": "369a13a6b889ca11dc988539b29b25e10dd99b9736f1e8bad629ea32817cdf83"
+  },
+  {
+    "path": "viogpu/shared/viogpu_display_color.h",
+    "mode": "100644",
+    "bytes": 16939,
+    "sha256": "9912aeaf377902f85fb68a4a032da4bc607b2a5e8fd5075c443647f8e81c3638"
+  },
+  {
+    "path": "viogpu/shared/viogpu_scanout_geometry.h",
+    "mode": "100644",
+    "bytes": 6790,
+    "sha256": "2b5d9f112d5c27ccbac603de818d67e5617c61021163e4c04fde467c57cc9405"
+  },
+  {
+    "path": "viogpu/shared/viogpu_scanout_profile.h",
+    "mode": "100644",
+    "bytes": 4353,
+    "sha256": "30426457020bee962f3b256648c184fb8a3a0ae2e18e5f2e99fa5bbdc0c82cff"
+  },
+  {
+    "path": "viogpu/shared/viogpu_wddm_abi.h",
+    "mode": "100644",
+    "bytes": 13851,
+    "sha256": "b2f33ffb18d21cc24468cc5719d80a1e7923aba74879fc86e7f3c6ed8e87c088"
+  },
+  {
+    "path": "viogpu/shared/viogpu_wddm_scanout.h",
+    "mode": "100644",
+    "bytes": 1427,
+    "sha256": "7fff0414b09a5d745531e94d2ec4490426f9132b61adfd32507f4cfbf3a8bdec"
+  },
+  {
+    "path": "viogpu/shared/viogpu_wddm_scanout_diagnostic.h",
+    "mode": "100644",
+    "bytes": 1713,
+    "sha256": "ab2ff78cd2ba812ee1dad4ae16d74c8069e514f7febf6694844593d28ab7c84a"
+  },
+  {
+    "path": "viogpu/shared/viogpum.h",
+    "mode": "100644",
+    "bytes": 2296,
+    "sha256": "b205637271ed2d1481e84fcde09b5ddafdc2b7aab1eb606edc3dcc3c3bfaa4ec"
+  },
+  {
+    "path": "viogpu/tests/native-timing/fence_test.cpp.in",
+    "mode": "100644",
+    "bytes": 2203,
+    "sha256": "191ddba163214c0e0ad85faac5eb5cf038041cebc63839156bc89dd2250f184e"
+  },
+  {
+    "path": "viogpu/tests/native-timing/native_timing_test.cpp",
+    "mode": "100644",
+    "bytes": 6268,
+    "sha256": "baf1efc86b80ba89fc1d949e80da39e333d15b67c817bc746a854e8f52ae5f1c"
+  },
+  {
+    "path": "viogpu/tests/native-timing/queue_test.cpp.in",
+    "mode": "100644",
+    "bytes": 13341,
+    "sha256": "1c802f7043023327384bd5fad1dd1b0948bdbbb8b1586dea437d2865ecacb3dd"
+  },
+  {
+    "path": "viogpu/tests/native-timing/ring_test.c",
+    "mode": "100644",
+    "bytes": 3389,
+    "sha256": "e7081b1cc0ce9a86833e2dc788ead9bf58db9859f9ac7588f5ed871c9e4674e2"
+  },
+  {
+    "path": "viogpu/tests/native-timing/run.py",
+    "mode": "100644",
+    "bytes": 9500,
+    "sha256": "718f2accf6e99bfe2f622ce2f9ebe5edb24f532f6573468872e100fb45600bfe"
+  },
+  {
+    "path": "viogpu/viogpudo/LICENSE",
+    "mode": "100644",
+    "bytes": 1477,
+    "sha256": "033017a141239c623292810d9fff8750c6361394a27b0184195448ca549f7b6f"
+  },
+  {
+    "path": "viogpu/viogpudo/clean.bat",
+    "mode": "100644",
+    "bytes": 37,
+    "sha256": "b40dbb89253434a22134f8fc1565f3c47b82314ad84ff7f167b351046e8ff5b8"
+  },
+  {
+    "path": "viogpu/viogpudo/driver.cpp",
+    "mode": "100644",
+    "bytes": 25539,
+    "sha256": "3aa1980e6ddada500693bd5ed8a98a51a2808111fcab85093d7e5bd5a884be86"
+  },
+  {
+    "path": "viogpu/viogpudo/driver.h",
+    "mode": "100644",
+    "bytes": 6879,
+    "sha256": "854fe9229ce59c39a29bb0e08045f6a26a0604e13f1f13063febe448febf0a89"
+  },
+  {
+    "path": "viogpu/viogpudo/native_blt_scanout.inl",
+    "mode": "100644",
+    "bytes": 5256,
+    "sha256": "405a0c2d1ab38b84c024d5e661f16c0e491364d73f32e86ff26a9ad391b8a33c"
+  },
+  {
+    "path": "viogpu/viogpudo/resource.h",
+    "mode": "100644",
+    "bytes": 359,
+    "sha256": "b8fe378ab0b36e079a81d9d6651fa622c10bf36c6783160b1abba0b2b1cb520d"
+  },
+  {
+    "path": "viogpu/viogpudo/trace.h",
+    "mode": "100644",
+    "bytes": 2612,
+    "sha256": "c7451c222d750317a8194e8e9f3639ce5dca3d2d7309cec9ff0aefce1aacea8c"
+  },
+  {
+    "path": "viogpu/viogpudo/viogpudo.cpp",
+    "mode": "100644",
+    "bytes": 913956,
+    "sha256": "deb714a51a6ef093d8443e86f6bb3b9f017f2d00d54d5afeb301a05d11ab0956"
+  },
+  {
+    "path": "viogpu/viogpudo/viogpudo.h",
+    "mode": "100644",
+    "bytes": 165773,
+    "sha256": "085fd001b205695d9b958eda1eef4457ac636cd8f20482423ac5e253f5f85f8c"
+  },
+  {
+    "path": "viogpu/viogpudo/viogpudo.inx",
+    "mode": "100644",
+    "bytes": 2825,
+    "sha256": "706ac86bb8b832b93503f1f5b2d165a1224d4145a213eed1ecef7c59f85ea224"
+  },
+  {
+    "path": "viogpu/viogpudo/viogpudo.props",
+    "mode": "100644",
+    "bytes": 1013,
+    "sha256": "9860c14487ea70de5542283a9dfc6413b4f2378bb23025747baca94d5998037f"
+  },
+  {
+    "path": "viogpu/viogpudo/viogpudo.rc",
+    "mode": "100644",
+    "bytes": 4454,
+    "sha256": "0cf04c028112684448c56694216aa0dc63a19ebf2dfa894aa8f0c9b9bbbdb7bd"
+  },
+  {
+    "path": "viogpu/viogpudo/viogpudo.vcxproj",
+    "mode": "100644",
+    "bytes": 16316,
+    "sha256": "46b66ebb50cf77ca1b767a47f0381579d54d4adc99793b25c4bc98ac2e7c3aef"
+  },
+  {
+    "path": "viogpu/viogpudo/viogpudo.vcxproj.filters",
+    "mode": "100644",
+    "bytes": 2923,
+    "sha256": "ecbd1226cab0931a8e71f15faccf2699fb92f892a7f4e6ebdcfde66550eae1d1"
+  },
+  {
+    "path": "viogpu/viogpuwddm/README.md",
+    "mode": "100644",
+    "bytes": 36312,
+    "sha256": "c794fc0f479f2cb9e37154f5531275d09fb2496d8d160e1632699dd006a0e66d"
+  },
+  {
+    "path": "viogpu/viogpuwddm/advanced_color_ddi.inc",
+    "mode": "100644",
+    "bytes": 26086,
+    "sha256": "6e3e87a42581fb11314a5b3f89ee6fa10c1faf4eb1f5b545de98bb064b8eab8b"
+  },
+  {
+    "path": "viogpu/viogpuwddm/check-contract.py",
+    "mode": "100644",
+    "bytes": 829876,
+    "sha256": "705731c85a1a06ea3515b345041dd88e06367e11a92e8425bf51a40515cd5a73"
+  },
+  {
+    "path": "viogpu/viogpuwddm/driver_entry.cpp",
+    "mode": "100644",
+    "bytes": 18698,
+    "sha256": "353d39da4073f668946d8348b33f57a49870475b1fb4266d4adb3635110ad191"
+  },
+  {
+    "path": "viogpu/viogpuwddm/native_blt_present.inl",
+    "mode": "100644",
+    "bytes": 22585,
+    "sha256": "822df8444bd66e26e9c3e280670db00623efe9502c5cdc340e9df785cfc86663"
+  },
+  {
+    "path": "viogpu/viogpuwddm/viogpuwddm.inx",
+    "mode": "100644",
+    "bytes": 2882,
+    "sha256": "729249d09bee983fd1a7a437edbf7f5605651bede1536f9f84dbd0fb64662c64"
+  },
+  {
+    "path": "viogpu/viogpuwddm/viogpuwddm.rc",
+    "mode": "100644",
+    "bytes": 1133,
+    "sha256": "a553716f74b2df1637c620fff678d6d5c739568ce6fb698628af3fdd79800fea"
+  },
+  {
+    "path": "viogpu/viogpuwddm/viogpuwddm.vcxproj",
+    "mode": "100644",
+    "bytes": 7149,
+    "sha256": "b324856dfebfa6fcc280fa42eace6b12efa97ec895d376465feb79dea47ba36a"
+  },
+  {
+    "path": "viogpu/viogpuwddm/wddm_runtime_domain.inc",
+    "mode": "100644",
+    "bytes": 4415,
+    "sha256": "dba669ea1f97ad1258b20cea4a9b97c068a0ddb87289d7c8414dac067ae51a49"
+  },
+  {
+    "path": "viogpu/viogpuwddm/wddmddi.cpp",
+    "mode": "100644",
+    "bytes": 747619,
+    "sha256": "151111e53bb9a40099a2c92b74dd8c39b8e6e9b0309b7aea24cf76580403fec3"
+  },
+  {
+    "path": "viogpu/viogpuwddm/wddmddi.h",
+    "mode": "100644",
+    "bytes": 22169,
+    "sha256": "e483c2b89ff10ba3a6de5d343aa81123b195c7937fb3c2b801b7fd30ce94f23e"
+  },
+  {
+    "path": "viogpu/viogpuwddm/wpp-non-owner.tpl",
+    "mode": "100644",
+    "bytes": 71,
+    "sha256": "e7ae4c1b27fa9189f7fd2b2454c3ba42991f9c99b64c0ab57a0793eabaca3530"
+  },
+  {
+    "path": "docs/kmd58652-source-manifest.json",
+    "mode": "100644",
+    "bytes": 34611,
+    "sha256": "6b0fb5701ba3e96c0e036dc48054d822e98f8e890fcb724d15306521b410030e",
+    "publication_metadata": true
+  }
+]

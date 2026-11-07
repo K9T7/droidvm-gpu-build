@@ -53,6 +53,9 @@ struct virtqueue {
     proc_virtqueue_is_interrupt_enabled is_interrupt_enabled;
     proc_virtqueue_has_buf has_buf;
     proc_virtqueue_shutdown shutdown;
+    /* Read-only diagnostic snapshot. Caller holds its existing queue lock.
+     * split: head + avail index; packed: head + wrap + descriptor buffer id. */
+    void (*peek_next_head)(struct virtqueue *, unsigned int *, unsigned int *, unsigned int *);
 };
 
 static inline int virtqueue_add_buf(struct virtqueue *vq, struct scatterlist sg[],

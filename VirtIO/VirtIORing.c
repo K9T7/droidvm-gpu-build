@@ -192,6 +192,15 @@ struct virtqueue_split {
 
 #pragma warning(pop)
 
+static void virtqueue_peek_next_head_split(struct virtqueue *_vq, unsigned int *head,
+                                          unsigned int *wrap, unsigned int *buffer_id)
+{
+    struct virtqueue_split *vq = splitvq(_vq);
+    *head = vq->first_unused;
+    *wrap = vq->master_vring_avail.idx; /* prepublication avail index, wraps at16 bits */
+    *buffer_id = vq->first_unused;
+}
+
 /* Returns the index of the first unused descriptor */
 static inline u16 get_unused_desc(struct virtqueue_split *vq)
 {
@@ -507,6 +516,7 @@ vring_new_virtqueue_split(unsigned int index,       /* virtqueue index */
     vq->vq.avail_va = vq->vring.avail;
     vq->vq.used_va = vq->vring.used;
     vq->vq.add_buf = virtqueue_add_buf_split;
+    vq->vq.peek_next_head = virtqueue_peek_next_head_split;
     vq->vq.detach_unused_buf = virtqueue_detach_unused_buf_split;
     vq->vq.disable_cb = virtqueue_disable_cb_split;
     vq->vq.enable_cb = virtqueue_enable_cb_split;

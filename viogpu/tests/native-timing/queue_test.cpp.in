@@ -1,0 +1,282 @@
+#include <algorithm>
+#include <atomic>
+#include <cstddef>
+#include <cstdint>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <cerrno>
+#include <functional>
+#include <thread>
+#include <vector>
+#ifdef _MSC_VER
+#include <intrin.h>
+#endif
+using ULONG = uint32_t;
+using UINT = uint32_t;
+using LONG = int32_t;
+using LONG64 = int64_t;
+using LONGLONG = int64_t;
+using NTSTATUS = int32_t;
+using ULONGLONG = uint64_t;
+using SIZE_T = size_t;
+using UCHAR = uint8_t;
+using CHAR = int8_t;
+using u32 = uint32_t;
+using BOOLEAN = bool;
+using PVOID = void *;
+using PUCHAR = UCHAR *;
+using PUINT = UINT *;
+using KIRQL = int;
+struct LIST_ENTRY { void *next; void *previous; };
+struct KEVENT { bool signaled; };
+struct LARGE_INTEGER { int64_t QuadPart; };
+struct PHYSICAL_ADDRESS { int64_t QuadPart; };
+struct VirtIOBufferDescriptor { PHYSICAL_ADDRESS physAddr; ULONG length; };
+constexpr bool TRUE = true, FALSE = false;
+constexpr ULONG PAGE_SIZE = 4096;
+constexpr ULONGLONG MAXULONGLONG = UINT64_MAX;
+constexpr int DISPATCH_LEVEL = 2, NonPagedPoolNx = 0;
+constexpr int PASSIVE_LEVEL = 0, Executive = 0, KernelMode = 0, IO_NO_INCREMENT = 0;
+constexpr NTSTATUS STATUS_SUCCESS = 0, STATUS_TIMEOUT = 258;
+#define _Out_
+#define DbgPrint(...)
+#define BYTE_OFFSET(p) (reinterpret_cast<uintptr_t>(p) & (PAGE_SIZE - 1))
+#define FIELD_OFFSET(type, field) offsetof(type, field)
+#define RtlCopyMemory(dst, src, count) std::memcpy(dst, src, count)
+#define RtlZeroMemory(dst, count) std::memset(dst, 0, count)
+using std::min;
+#include "viogpu_3d_wire.h"
+// INSERT_DEFINITIONS
+
+static int checks = 0;
+static void check(bool condition, const char *name)
+{
+    ++checks;
+    if (!condition) { std::printf("FAIL %s\n", name); std::exit(1); }
+}
+static LONG InterlockedCompareExchange(volatile LONG *p, LONG value, LONG expected)
+{
+#ifdef _MSC_VER
+    return static_cast<LONG>(_InterlockedCompareExchange(reinterpret_cast<volatile long *>(p), value, expected));
+#else
+    __atomic_compare_exchange_n(p, &expected, value, false, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST);
+    return expected;
+#endif
+}
+static LONG InterlockedExchange(volatile LONG *p, LONG value)
+{
+#ifdef _MSC_VER
+    return static_cast<LONG>(_InterlockedExchange(reinterpret_cast<volatile long *>(p), value));
+#else
+    return __atomic_exchange_n(p, value, __ATOMIC_SEQ_CST);
+#endif
+}
+static int irql = 0;
+static bool allocationFails = false;
+static bool addressValid = true;
+static bool zeroPhysical = false;
+static unsigned allocations = 0, frees = 0;
+static int KeGetCurrentIrql() { return irql; }
+static ULONGLONG interruptTime = 0x123456789abcdef0ULL;
+static ULONGLONG KeQueryInterruptTime() { return interruptTime; }
+static LONG64 VioGpuReadSynchronousEpochState(volatile LONG64 *epoch) { return *epoch; }
+static void KeClearEvent(KEVENT *event) { event->signaled = false; }
+static void KeSetEvent(KEVENT *event, int, bool) { event->signaled = true; }
+static std::function<void()> waitAction;
+static unsigned waits = 0;
+static NTSTATUS KeWaitForSingleObject(KEVENT *event, int, int, bool, LARGE_INTEGER *timeout)
+{
+    check(irql == PASSIVE_LEVEL && timeout->QuadPart < 0, "space wait holds no spin lock and is bounded");
+    ++waits;
+    if (event->signaled) return STATUS_SUCCESS;
+    if (waitAction) waitAction();
+    if (event->signaled) return STATUS_SUCCESS;
+    interruptTime += static_cast<ULONGLONG>(-timeout->QuadPart);
+    return STATUS_TIMEOUT;
+}
+static bool MmIsAddressValid(const void *) { return addressValid; }
+static PHYSICAL_ADDRESS MmGetPhysicalAddress(const void *p)
+{ return {zeroPhysical ? 0 : static_cast<int64_t>(reinterpret_cast<uintptr_t>(p))}; }
+static void *ExAllocatePoolUninitialized(int, SIZE_T bytes, int)
+{ if (allocationFails) return nullptr; ++allocations; return std::malloc(bytes); }
+static void ExFreePoolWithTag(void *p, int) { ++frees; std::free(p); }
+
+struct CtrlQueue
+{
+    void *m_pBuf = this;
+    volatile LONG m_QueueFailurePublication = 0;
+    VIOGPU_QUEUE_FAILURE_DIAGNOSTIC m_FirstQueueFailure = {};
+    KEVENT m_SynchronousQueueSpace = {};
+    GPU_VBUFFER *nextCompletion = nullptr;
+    std::function<void()> afterUnlock;
+    int result = 0;
+    ULONG queueFlags = 3;
+    unsigned adds = 0, kicks = 0, lockDepth = 0;
+    void Lock(KIRQL *saved) { *saved = irql; irql = DISPATCH_LEVEL; ++lockDepth; }
+    void Unlock(KIRQL saved) { --lockDepth; irql = saved; if (afterUnlock) afterUnlock(); }
+    int AddBuf(VirtIOBufferDescriptor *, UINT, UINT, GPU_VBUFFER *, void *, ULONGLONG)
+    { check(lockDepth == 1, "enqueue is locked"); ++adds; return result; }
+    void Kick() { ++kicks; }
+    void *GetBuf(UINT *length)
+    {
+        check(lockDepth == 1, "completed descriptor is consumed under the queue lock");
+        auto value = nextCompletion; nextCompletion = nullptr;
+        *length = value ? value->resp_size : 0;
+        return value;
+    }
+    ULONG ReadQueueDiagnosticFlags()
+    { check(lockDepth == 1, "used-ring observation is locked"); return queueFlags; }
+    void RecordFirstQueueFailure(const GPU_VBUFFER *, ULONG, int, ULONG, UINT, UINT, UINT);
+    BOOLEAN GetFirstQueueFailure(VIOGPU_QUEUE_FAILURE_DIAGNOSTIC *);
+    int QueueBuffer(GPU_VBUFFER *);
+    int QueueSynchronousBuffer(GPU_VBUFFER *, volatile LONG64 *, LONG64);
+    GPU_VBUFFER *DequeueBuffer(UINT *);
+};
+// INSERT_PRODUCTION
+
+static void pressure(GPU_VBUFFER &buffer)
+{
+    const LONG64 expected = (LONG64(7) << 32) | 1;
+    volatile LONG64 epoch = expected;
+    auto completed = [&](CtrlQueue &queue) {
+        queue.result = 0; queue.nextCompletion = &buffer;
+        UINT length = 0;
+        check(queue.DequeueBuffer(&length) == &buffer, "actual dequeue wakes the space waiter");
+    };
+    CtrlQueue delayed;
+    delayed.result = -ENOSPC;
+    waits = 0; waitAction = [&] { completed(delayed); };
+    check(delayed.QueueSynchronousBuffer(&buffer, &epoch, expected) == 0 && waits == 1 &&
+          delayed.adds == 2 && delayed.kicks == 1, "full ring retries once after completion and submits exactly once");
+    CtrlQueue raced;
+    raced.result = -ENOSPC; waits = 0; waitAction = {};
+    bool delivered = false;
+    raced.afterUnlock = [&] { if (!delivered) { delivered = true; completed(raced); } };
+    check(raced.QueueSynchronousBuffer(&buffer, &epoch, expected) == 0 && waits == 1 &&
+          raced.adds == 2 && raced.kicks == 1, "completion before wait is not lost");
+    CtrlQueue stale;
+    stale.result = -ENOSPC; waits = 0;
+    waitAction = [&] { epoch = expected + (LONG64(1) << 32); completed(stale); };
+    check(stale.QueueSynchronousBuffer(&buffer, &epoch, expected) < 0 && stale.adds == 1 && !stale.kicks,
+          "epoch change while waiting prevents stale submission");
+    epoch = expected;
+    CtrlQueue timeout;
+    timeout.result = -ENOSPC; waits = 0; waitAction = {};
+    const auto started = interruptTime;
+    check(timeout.QueueSynchronousBuffer(&buffer, &epoch, expected) == -ENOSPC && waits == 1 &&
+          timeout.adds == 1 && interruptTime - started == 10000000 && !timeout.kicks,
+          "no completion has one finite one-second admission wait");
+    CtrlQueue spurious;
+    spurious.result = -ENOSPC; waits = 0;
+    waitAction = [&] { interruptTime += 2500000; KeSetEvent(&spurious.m_SynchronousQueueSpace, 0, false); };
+    check(spurious.QueueSynchronousBuffer(&buffer, &epoch, expected) == -ENOSPC && waits == 4 &&
+          !spurious.kicks, "spurious space notifications cannot renew the total deadline");
+    CtrlQueue broken;
+    broken.result = -1; waits = 0; waitAction = {};
+    check(broken.QueueSynchronousBuffer(&buffer, &epoch, expected) == -1 && !waits && broken.adds == 1,
+          "permanent queue failure is never retried");
+    CtrlQueue raised;
+    irql = DISPATCH_LEVEL;
+    check(raised.QueueSynchronousBuffer(&buffer, &epoch, expected) < 0 && !raised.adds,
+          "blocking admission refuses elevated IRQL");
+    irql = PASSIVE_LEVEL;
+}
+
+int main()
+{
+    alignas(4096) unsigned char storage[8192] = {};
+    GPU_RES_UNREF command = {};
+    command.hdr.type = VIRTIO_GPU_CMD_RESOURCE_UNREF;
+    command.resource_id = 6;
+    std::memcpy(storage + PAGE_SIZE - 16, &command, sizeof(command));
+    GPU_VBUFFER buffer = {};
+    buffer.buf = reinterpret_cast<char *>(storage + PAGE_SIZE - 16);
+    buffer.size = sizeof(command);
+    buffer.resp_buf = reinterpret_cast<char *>(storage + PAGE_SIZE + 128);
+    buffer.resp_size = sizeof(GPU_CTRL_HDR);
+    buffer.synchronous_epoch_state = (LONG64(7) << 32) | 1;
+    VIOGPU_QUEUE_FAILURE_DIAGNOSTIC record = {};
+    CtrlQueue success;
+    check(success.QueueBuffer(&buffer) == 0 && success.adds == 1 && success.kicks == 1,
+          "success still enqueues and kicks once");
+    check(!success.GetFirstQueueFailure(&record), "success creates no failure");
+
+    CtrlQueue full;
+    full.result = -28;
+    buffer.response_size = 17;
+    check(full.QueueBuffer(&buffer) == -28 && full.kicks == 0 && full.lockDepth == 0,
+          "full queue result and ownership are unchanged");
+    check(full.GetFirstQueueFailure(&record) && record.Stage == VioGpuQueueFailureAdd &&
+          record.Result == static_cast<ULONG>(-28) && record.QueueFlags == 3 &&
+          record.OutCount == 2 && record.InCount == 1 && record.DescriptorCapacity == 3 &&
+          record.Flags == 3 && record.Type == VIRTIO_GPU_CMD_RESOURCE_UNREF && record.ResourceId == 6 &&
+          record.EpochGeneration == 7 && record.TimeLow == 0x9abcdef0 && record.TimeHigh == 0x12345678,
+          "full queue preserves exact command, SG, result and clock");
+    const auto first = record;
+    full.result = -1; full.queueFlags = 0;
+    check(full.QueueBuffer(&buffer) == -1, "later queue result still returned");
+    check(full.GetFirstQueueFailure(&record) && !std::memcmp(&first, &record, sizeof(record)),
+          "first rejection remains immutable");
+    CtrlQueue absent;
+    absent.result = -1; absent.queueFlags = 0;
+    check(absent.QueueBuffer(&buffer) == -1 && absent.GetFirstQueueFailure(&record) && record.QueueFlags == 0,
+          "absent queue distinguished from full queue");
+    CtrlQueue async;
+    async.result = -28; buffer.synchronous_epoch_state = 0;
+    check(async.QueueBuffer(&buffer) == -28 && !async.GetFirstQueueFailure(&record),
+          "retryable asynchronous pressure does not consume synchronous record");
+    buffer.synchronous_epoch_state = (LONG64(7) << 32) | 1;
+
+    CtrlQueue noPool;
+    noPool.m_pBuf = nullptr;
+    check(noPool.QueueBuffer(&buffer) == -1 && noPool.GetFirstQueueFailure(&record) &&
+          record.Stage == VioGpuQueueFailurePool && noPool.adds == 0, "missing pool recorded before enqueue");
+    CtrlQueue invalid;
+    buffer.size = -1;
+    check(invalid.QueueBuffer(&buffer) == -1 && invalid.GetFirstQueueFailure(&record) &&
+          record.Stage == VioGpuQueueFailureCapacity && record.CommandBytes == 0, "invalid size is bounded");
+    buffer.size = sizeof(command);
+    CtrlQueue badAddress;
+    const auto original = buffer.buf;
+    buffer.buf = reinterpret_cast<char *>(uintptr_t(1)); addressValid = false;
+    check(badAddress.QueueBuffer(&buffer) == -1 && badAddress.GetFirstQueueFailure(&record) &&
+          record.Stage == VioGpuQueueFailureSgBuild && record.Flags == 0 && badAddress.adds == 0,
+          "bad SG does not decode inaccessible command memory");
+    buffer.buf = original; addressValid = true; zeroPhysical = true;
+    CtrlQueue badPhysical;
+    check(badPhysical.QueueBuffer(&buffer) == -1 && badPhysical.GetFirstQueueFailure(&record) &&
+          record.Stage == VioGpuQueueFailureSgBuild, "zero physical address is distinct from queue refusal");
+    zeroPhysical = false;
+
+    std::vector<unsigned char> payload(PAGE_SIZE * 300);
+    buffer.data_buf = payload.data(); buffer.data_size = static_cast<ULONG>(payload.size());
+    allocationFails = true;
+    CtrlQueue noSg;
+    check(noSg.QueueBuffer(&buffer) == -1 && noSg.GetFirstQueueFailure(&record) &&
+          record.Stage == VioGpuQueueFailureSgAllocation, "large SG allocation failure recorded");
+    allocationFails = false; irql = DISPATCH_LEVEL + 1;
+    CtrlQueue highIrql;
+    check(highIrql.QueueBuffer(&buffer) == -1 && highIrql.GetFirstQueueFailure(&record) &&
+          record.Stage == VioGpuQueueFailureIrql, "large SG rejected at high IRQL");
+    irql = 0;
+    CtrlQueue large;
+    large.result = -28;
+    check(large.QueueBuffer(&buffer) == -28 && allocations == frees && allocations == 1,
+          "temporary SG freed after rejected enqueue");
+
+    CtrlQueue publication;
+    publication.m_QueueFailurePublication = 1;
+    check(!publication.GetFirstQueueFailure(&record), "incomplete publication is unreadable");
+    publication.m_QueueFailurePublication = 0;
+    std::vector<std::thread> writers;
+    for (unsigned i = 0; i < 16; ++i)
+        writers.emplace_back([&, i] { publication.RecordFirstQueueFailure(&buffer, VioGpuQueueFailureAdd,
+                                                                          -28, 3, i + 4, i + 3, 1); });
+    for (auto &writer : writers) writer.join();
+    check(publication.GetFirstQueueFailure(&record) && record.DescriptorCapacity == record.OutCount + record.InCount &&
+          record.ResourceId == 6, "concurrent first-writer record is coherent");
+    buffer.data_buf = nullptr; buffer.data_size = 0;
+    pressure(buffer);
+    std::printf("PASS %d production queue admission checks\n", checks);
+}

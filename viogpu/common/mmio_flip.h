@@ -63,7 +63,7 @@ struct VioGpuFlipTarget
     unsigned long long PlacementOffset;
     bool HasAllocation;
     bool OwnedByAdapter;
-    bool StandardPrimary;
+    bool ScanoutPrimary;
     bool PlacementValid;
     /* Ten-bit primary. Set only by the Advanced Color build, where such
      * allocations exist. A flip carries no color space of its own, so one is
@@ -104,7 +104,7 @@ inline VioGpuFlipTargetStatus VioGpuValidateFlipTarget(const VioGpuFlipTarget &t
     {
         return VioGpuFlipTargetForeign;
     }
-    if (!target.StandardPrimary)
+    if (!target.ScanoutPrimary)
     {
         return VioGpuFlipTargetNotPrimary;
     }
@@ -184,5 +184,58 @@ enum : unsigned
     VioGpuOverlayFlipCalls = 88,
     VioGpuOverlayFlipRejects = 89,
     VioGpuOverlayFlipAccepts = 90,
-    VioGpuDisplayCounterCount = 91,
+    /* Most five second slices any synchronous control request has waited for
+     * its host answer, sampled with each guest-allocation GEM_NEW. More than
+     * one is a host stall that was waited out rather than turned into a
+     * boot-long loss of the native transport. */
+    VioGpuSynchronousLongestWaitSlices = 91,
+    /* Where a late flip spends its time. A flip completes at the first vsync
+     * after the worker has bound it, so one that takes longer than the time
+     * left to that vsync shows a frame twice. Record time from the MMIO flip to
+     * the bind and the phases of a HostSurface present inside it. Counts
+     * are over thresholds so that a window can be diffed; the Last* values
+     * describe the most recent flip that took over 3 ms. */
+    VioGpuFlipLatencyOver3ms = 92,
+    VioGpuFlipLatencyOver6ms = 93,
+    VioGpuFlipPickupOver2ms = 94,
+    VioGpuHostSurfaceReleaseWaitOver2ms = 95,
+    VioGpuHostSurfaceWriterWaits = 96,
+    VioGpuHostSurfaceIdleWaitOver1ms = 97,
+    VioGpuHostSurfaceScanoutOver2ms = 98,
+    VioGpuHostSurfaceAcceptOver2ms = 99,
+    VioGpuFlipLastSlowPickupUsec = 100,
+    VioGpuFlipLastSlowReleaseUsec = 101,
+    VioGpuFlipLastSlowScanoutUsec = 102,
+    VioGpuFlipLastSlowAcceptUsec = 103,
+    VioGpuFlipLastSlowTotalUsec = 104,
+    VioGpuFlipLatencyMaxUsec = 105,
+    /* A slow host accept split into the host answer reaching the guest
+     * callback (delivery) and the waiting worker running again (wake). */
+    VioGpuHostSurfaceAcceptSlowDelivery = 106,
+    VioGpuHostSurfaceAcceptSlowWake = 107,
+    VioGpuHostSurfaceLastSlowDeliveryUsec = 108,
+    VioGpuHostSurfaceLastSlowWakeUsec = 109,
+    /* MMIO flips published more than 4 ms after the last vsync: the
+     * compositor itself was late, whatever the flip path then took. */
+    VioGpuFlipArrivalOver4ms = 110,
+    /* Control-queue drains a HostSurface flip requested itself while its host
+     * answer had not yet arrived by interrupt. */
+    VioGpuHostSurfaceControlPolls = 111,
+    /* Where a HostSurface write the flip waits on spends its time: VidSch
+     * (DxgkDdiRender to SubmitCommand), our dispatch (to host issue), and
+     * host execution plus fence delivery (to retirement). */
+    VioGpuSurfaceWriterVidSchOver2ms = 112,
+    VioGpuSurfaceWriterDispatchOver1ms = 113,
+    VioGpuSurfaceWriterRetireOver2ms = 114,
+    /* Guest interrupt timing: control-queue ISR to DPC, the DPC's own run,
+     * and the vsync timer firing more than 1 ms after its due time. */
+    VioGpuIsrToDpcOver1ms = 115,
+    VioGpuDpcRunOver1ms = 116,
+    VioGpuVsyncLateOver1ms = 117,
+    /* Imports whose owner destroyed the shared allocation first: kept as
+     * tombstones until the importer releases them, and the render references
+     * to them dropped instead of failing the importer's submission. */
+    VioGpuRevokedImportsKept = 118,
+    VioGpuRevokedImportRefsSkipped = 119,
+    VioGpuDisplayCounterCount = 120,
 };

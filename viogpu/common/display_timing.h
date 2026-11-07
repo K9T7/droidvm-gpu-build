@@ -316,3 +316,56 @@ static inline unsigned long long VioGpuTimingPeriod100ns(const VIOGPU_DISPLAY_TI
     }
     return (10000000ULL * t.TotalWidth * t.TotalHeight + t.PixelClock / 2) / t.PixelClock;
 }
+
+/* Keep the next frame on the QPC phase, independent of timer quantization or
+ * callback latency. A rounded periodic 6.06 ms timer fired every 6.5 ms and
+ * reduced a 165 Hz mode to 153.6 Hz. One-shot wakeups use the remaining time
+ * to this phase deadline. After a stall, skip missed whole periods to the first
+ * strictly future point on the existing grid. Never emit catch-up vblanks or
+ * discard the fractional phase by restarting the grid at callback arrival.
+ * If no signed future grid point is representable, leave the deadline unchanged
+ * and refuse delivery; saturating would invent an off-grid/repeated deadline. */
+static inline bool VioGpuVsyncDue(long long now, long long period, long long *nextDue)
+{
+    if (nextDue == nullptr || period <= 0 || now < *nextDue)
+    {
+        return false;
+    }
+    const unsigned long long late = static_cast<unsigned long long>(now) -
+                                    static_cast<unsigned long long>(*nextDue);
+    const long long remaining = period - static_cast<long long>(late % static_cast<unsigned long long>(period));
+    if (now > 0x7fffffffffffffffLL - remaining)
+    {
+        return false;
+    }
+    *nextDue = now + remaining;
+    return true;
+}
+
+/* Convert the remaining absolute QPC deadline to a relative high-resolution
+ * timer delay, rounding up so conversion cannot schedule before nextDue.
+ * ExSetTimer requires a strictly negative DueTime for high-resolution timers;
+ * an already-due deadline therefore uses the minimum relative delay. */
+static inline long long VioGpuVsyncDelay100ns(long long now, long long nextDue, long long frequency)
+{
+    const unsigned long long units = 10000000;
+    const unsigned long long limit = 0x7fffffffffffffffULL;
+    if (frequency <= 0 || static_cast<unsigned long long>(frequency) > limit / units)
+    {
+        return 0;
+    }
+    if (nextDue <= now)
+    {
+        return 1;
+    }
+    const unsigned long long ticks = static_cast<unsigned long long>(nextDue) -
+                                     static_cast<unsigned long long>(now);
+    const unsigned long long seconds = ticks / frequency;
+    const unsigned long long fraction = (ticks % frequency) * units;
+    const unsigned long long fractionUnits = fraction / frequency + (fraction % frequency != 0);
+    if (seconds > (limit - fractionUnits) / units)
+    {
+        return static_cast<long long>(limit);
+    }
+    return static_cast<long long>(seconds * units + fractionUnits);
+}

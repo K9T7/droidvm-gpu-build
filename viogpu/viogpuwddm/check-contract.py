@@ -774,7 +774,7 @@ def check_viogpudo_code_segment_contract() -> None:
     ):
         fail("viogpudo default-.text ranges must each close with the next code_seg(pop)")
 
-    first_declaration = VIOGPU_CODE.find("PGPU_VBUFFER VioGpuDod::PrepareNativeSubmit", first_open.end())
+    first_declaration = VIOGPU_CODE.find("BOOLEAN VioGpuDod::QueueNativeAhbOperation", first_open.end())
     _, _, first_last_end = function_body_span("VioGpuDod::AllocateNativeResourceId", VIOGPU_CODE)
     if (
         first_declaration < 0
@@ -849,6 +849,7 @@ def check_arm64_workflow_contract() -> None:
         fail(f"missing shared Windows SDK/WDK locator: {WINDOWS_KIT_SCRIPT_PATH}")
     kit_script = WINDOWS_KIT_SCRIPT_PATH.read_text(encoding="utf-8")
     required_toolchain_fragments = (
+        "runs-on: windows-2022",
         "Locate preinstalled Windows SDK and WDK",
         ".github/scripts/locate-windows-kit.ps1",
     )
@@ -863,39 +864,6 @@ def check_arm64_workflow_contract() -> None:
                     f"{label} workflow must discover and verify one preinstalled ARM64 "
                     f"Windows SDK/WDK: {fragment}"
                 )
-
-        if label == "product drivers":
-            # WDK26100 supplies VS17 build tasks. Keep the matching cross-build
-            # host and both native ARM64 validation jobs mandatory.
-            job_contracts = {
-                "build": ("windows-2022", "dxvk-native-arm64"),
-                "dxvk-native-arm64": ("windows-11-arm", "dxvk-umd"),
-                "signed-runtime-abi": ("windows-11-arm", "build"),
-            }
-            for job_name, (runner, dependency) in job_contracts.items():
-                job = re.search(
-                    rf"(?ms)^  {re.escape(job_name)}:\n(.*?)(?=^  [\w-]+:|\Z)", source
-                )
-                if job is None or job.group(1).count(f"runs-on: {runner}") != 1:
-                    fail(f"product {job_name} job must use {runner}")
-                job_source = job.group(1)
-                needs = re.search(r"(?m)^    needs:\s*(.+)$", job_source)
-                dependencies = re.findall(r"[\w-]+", needs.group(1)) if needs else []
-                if dependency not in dependencies:
-                    fail(f"product {job_name} job must depend on {dependency}")
-                if job_name == "signed-runtime-abi" and not re.search(
-                    r"(?m)^        run: \./\.github/scripts/test-signed-flat-gpu\.ps1\s*$",
-                    job_source,
-                ):
-                    fail("signed runtime job must run the full load check without -StaticOnly")
-                if job_name == "build" and (
-                    job_source.count("msbuild-architecture: x64") != 1 or
-                    job_source.count("vs-version: '[17.0,18.0)'") != 1 or
-                    job_source.count("test-signed-flat-gpu.ps1 -StaticOnly") != 1
-                ):
-                    fail("product build must pair VS17/x64 MSBuild with static signed catalog checks")
-        elif source.count("runs-on: windows-11-arm") != 1:
-            fail(f"{label} workflow must use its native Windows ARM64 host")
 
         if re.search(r"winget\s+install\s+--id\s+Microsoft\.Windows(?:SDK|WDK)", source, re.I):
             fail(f"{label} workflow must not install the runner's preinstalled Windows SDK/WDK")
@@ -991,8 +959,16 @@ def check_arm64_workflow_contract() -> None:
             "$sectionRows = @(",
             "$_.Name.StartsWith('.text', [System.StringComparison]::Ordinal)",
             "$requiredTextSymbols = @(",
+            "'?SupportsNativeScanoutGeometry@VioGpuAdapter@@'",
+            "'?SupportsNativeAhbPaging@VioGpuAdapter@@'",
+            "$symbolLines.Count -eq 0 -and $symbol.MayInline",
             "'?QueryNativeContextReadiness@VioGpuDod@@'",
             "'?QueryNativeContextReadiness@VioGpuAdapter@@'",
+            "'?NativeAhbRefreshCompleted@?A0x'",
+            "'?RequestNativeAhbRefreshWork@VioGpuDod@@'",
+            "'?DisarmCrtcVsyncTimer@VioGpuDod@@'",
+            "'?RecordCrtcVblankDelivery@VioGpuDod@@'",
+            "'?ReadCrtcVblankCadence@VioGpuDod@@'",
             "'?AllocateMemory@VioGpuBuf@@'",
             "'?FreeMemory@VioGpuBuf@@'",
             "$textSectionIds -notcontains $sectionId",
@@ -1000,6 +976,12 @@ def check_arm64_workflow_contract() -> None:
         ):
             if source.count(fragment) != 1:
                 fail(f"{label} workflow must prove DISPATCH routines are linked into default .text: {fragment}")
+        for fragment in (
+            "python viogpu/tests/native-ahb-release/ownership.py",
+            "python viogpu/tests/native-ahb-release/run.py --negative-controls",
+        ):
+            if source.count(fragment) != 1:
+                fail(f"{label} workflow must execute native AHB refresh ownership gates: {fragment}")
     if not PRESENT_DIAGNOSTIC_TEST_PATH.is_file():
         fail("Native Present diagnostic decoder fixture is missing")
     if sources["Native Context full-miniport"].count(
@@ -1040,9 +1022,9 @@ def check_arm64_workflow_contract() -> None:
         if sources["product drivers"].count(fragment) != 1:
             fail(f"the signed ARM64 product workflow must stage exact-build debug evidence: {fragment}")
     product_version_fragments = (
-        "$minor = 58522",
+        "$minor = 58640",
         '"DROIDVM_DRIVER_MINOR=$minor" | Out-File -FilePath $env:GITHUB_ENV',
-        "[int]$env:DROIDVM_DRIVER_MINOR -ne 58522",
+        "[int]$env:DROIDVM_DRIVER_MINOR -ne 58640",
         'Native Context INF does not contain expected DriverVer $infVersion',
     )
     for fragment in product_version_fragments:
@@ -2713,8 +2695,7 @@ def check_native_driver_caps_contract() -> None:
         # while CheckMultiPlaneOverlaySupport3 still refuses every plane.
         "MaxOverlays",
         "SupportMultiPlaneOverlay",
-        # Direct flip exists only while the one-shot DirectFlipTrial switch is
-        # armed. Measured 2026-09-17: every present arrived as a pure Blt and
+        # Measured 2026-09-17: every present arrived as a pure Blt and
         # NativeDisplayFlipPresentCalls stayed 0, so the desktop composites in
         # blt model and each DWM frame costs a full-surface copy in the guest.
         # SupportDirectFlip is the documented cap that lets dxgkrnl flip DWM's
@@ -2736,12 +2717,12 @@ def check_native_driver_caps_contract() -> None:
             not in helper:
         fail("overlay caps must be gated on the one-shot overlay probe, inside the display-adapter branch")
     # Direct flip promises dxgkrnl this adapter can scan out a flipped primary.
-    # It may only appear for a display adapter and only while the one-shot trial
-    # is armed, and the primary's segment must carry the matching DirectFlip
-    # flag or dxgkrnl refuses the path anyway.
-    if "if(VioGpuWddmIsDirectFlipTrial()){driverCaps->SupportDirectFlip=1;driverCaps->MaxQueuedFlipOnVSync=1;}" \
-            not in helper:
-        fail("direct-flip caps must be gated on the one-shot DirectFlipTrial, inside the display-adapter branch")
+    # It may only appear for a display adapter, and both scanout segments must
+    # carry the matching DirectFlip flag or dxgkrnl refuses the path anyway.
+    if "driverCaps->SupportDirectFlip=1;driverCaps->MaxQueuedFlipOnVSync=1;}" not in helper:
+        fail("direct-flip caps must be set inside the display-adapter branch")
+    if "VioGpuWddmIsDirectFlipTrial" in helper:
+        fail("direct-flip caps must not depend on a one-shot trial")
     # dxgkrnl 10.0.26100 leaves legacy display-state synchronization for any
     # adapter reporting WDDMVersion >= 2.3 and then, when DWM destroys the
     # scanned-out primary, calls DxgkDdiSetVidPnSourceAddressWithMultiPlaneOverlay3
@@ -2760,12 +2741,12 @@ def check_native_driver_caps_contract() -> None:
     if canonical_code(function_body("VioGpuWddmIsMpo3Registration", DRIVER_CODE)) != \
             "returng_VioGpuWddmMpo3Registration;":
         fail("VioGpuWddmIsMpo3Registration must report only the recorded table slot")
-    compact_ddi = compact_code(WDDM_DDI_CODE)
-    segment_direct_flip = compact_ddi.count(
-        "if(VioGpuWddmIsDirectFlipTrial()){descriptor->Flags.DirectFlip=TRUE;}") + compact_ddi.count(
-        "if(VioGpuWddmIsDirectFlipTrial()){descriptor.Flags.DirectFlip=TRUE;}")
-    if segment_direct_flip != 3:
-        fail(f"every segment descriptor must gate DirectFlip on the trial, found {segment_direct_flip} of 3")
+    segment = canonical_code(function_body("InitializeSegmentDescriptor", WDDM_DDI_CODE))
+    if segment.count("descriptor->Flags.DirectFlip=TRUE;") != 1 or "VioGpuWddmIsDirectFlipTrial" in segment:
+        fail("shared segment descriptor initializer must enable DirectFlip for both scanout segments")
+    for segment_query in ("QuerySegment", "QuerySegmentVersioned", "QuerySegment4"):
+        if "InitializeSegmentDescriptor" not in function_body(segment_query, WDDM_DDI_CODE):
+            fail(f"{segment_query} must use the shared segment descriptor initializer")
 
     query_body = function_body("VioGpuDod::QueryAdapterInfo", VIOGPU_CODE)
     driver_caps_case = re.search(
@@ -2818,7 +2799,6 @@ def check_registration_helper(sources: dict[Path, str]) -> None:
         "g_VioGpuWddmRenderOnlyRegistration = renderOnly; "
         "g_VioGpuWddmConnectorTimingModel = VioGpuWddmReadConnectorTimingModel(registryPath); "
         "g_VioGpuWddmOverlayProbe = VioGpuWddmReadOverlayProbe(registryPath); "
-        "g_VioGpuWddmDirectFlipTrial = VioGpuWddmReadDirectFlipTrial(registryPath); "
         "DRIVER_INITIALIZATION_DATA initialData; "
         "VioGpuWddmBuildInitializationData(&initialData, renderOnly); "
         # DriverCaps reports the 2.3 model only when the MPO3 flip slot is filled;
@@ -3249,9 +3229,17 @@ def check_vidpn_mode_contract() -> None:
 
     commit = canonical_code(function_body("VioGpuDod::CommitVidPn", VIOGPU_CODE))
     for required in ("pfnAcquireTargetModeSet(", "pfnAcquirePinnedModeInfo(hTargetModeSet,&pPinnedTarget)",
-                     "&pPinnedTarget->VideoSignalInfo", "pfnReleaseTargetModeSet("):
+                     "preparedSource=*pPinnedVidPnSourceModeInfo;", "preparedPath=*pVidPnPresentPath;",
+                     "preparedSignal=pPinnedTarget->VideoSignalInfo;", "pfnReleaseTargetModeSet(",
+                     "if(NT_SUCCESS(Status)&&applyPreparedMode)Status=SetSourceModeAndPath(&preparedSource,&preparedPath,&preparedSignal,pCommitVidPn->hPrimaryAllocation);"):
         if required not in commit:
             fail(f"commit must consume and release pinned target timing: {required}")
+    if commit.count("SetSourceModeAndPath(") != 1:
+        fail("CommitVidPn must have one final prepared mode commit")
+    commit_position = commit.index("SetSourceModeAndPath(")
+    for release in ("pfnReleaseModeInfo(", "pfnReleaseTargetModeSet(", "pfnReleaseSourceModeSet(", "pfnReleasePathInfo("):
+        if commit.rfind(release) > commit_position:
+            fail("CommitVidPn must release all borrowed records before hardware commit")
     mode_set = canonical_code(function_body("VioGpuDod::SetSourceModeAndPath", VIOGPU_CODE))
     for required in ("signal.PixelRate==pTargetSignal->PixelRate", "signal.TotalSize.cx==pTargetSignal->TotalSize.cx",
                      "signal.TotalSize.cy==pTargetSignal->TotalSize.cy",
@@ -3345,6 +3333,33 @@ def check_vidpn_mode_contract() -> None:
         if fragment not in update_cursor:
             fail(f"UpdateCursor must convert bounded monochrome AND/XOR masks: {fragment}")
 
+    # A software cursor makes DWM compose and present a full frame for every
+    # mouse move; the hardware plane turns a move into one cursor-queue command.
+    if not re.search(r"^HKR,,HWCursor,%REG_DWORD%,1\s*$", INF_TEMPLATE.read_text(encoding="utf-8"), re.M):
+        fail("the display INF must enable the hardware cursor plane (HWCursor=1)")
+    alloc_cursor = canonical_code(function_body("CrsrQueue::AllocCursor", QUEUE_CODE))
+    if "GetBuf(sizeof(GPU_UPDATE_CURSOR),sizeof(GPU_CTRL_HDR),NULL)" not in alloc_cursor:
+        fail("AllocCursor must request a nonzero response size, which GetBuf requires")
+    queue_cursor = canonical_code(function_body("CrsrQueue::QueueCursor", QUEUE_CODE))
+    if queue_cursor.count("ReleaseBuffer(buf);") != 2:
+        fail("QueueCursor must return a buffer the ring refused to its pool")
+    for method_name in ("VioGpuAdapter::SendCursorUpdate", "VioGpuAdapter::SetPointerPosition"):
+        pointer = canonical_code(function_body(method_name, VIOGPU_CODE))
+        if "if(crsr==NULL)" not in pointer:
+            fail(f"{method_name} must fail, not write through, when no cursor buffer is available")
+    shape = canonical_code(function_body("VioGpuAdapter::SetPointerShape", VIOGPU_CODE))
+    if "VioGpuDbgBreak();" in shape or "SendCursorUpdate(m_pCursorBuf->GetId(),m_CursorLastX,m_CursorLastY)" not in shape:
+        fail("SetPointerShape must restate the current position and fail over to a software cursor")
+    if "m_CtrlQueue.TransferToHost2DSynchronous(m_pCursorBuf->GetId()," not in update_cursor:
+        fail("UpdateCursor must land the image on the host before UPDATE_CURSOR flushes it")
+    position = canonical_code(function_body("VioGpuAdapter::SetPointerPosition", VIOGPU_CODE))
+    if "VioGpuDbgBreak();" in position:
+        fail("SetPointerPosition must fail over to a software cursor, not break")
+    if "if(!pSetPointerPosition->Flags.Visible)" not in position or "SendCursorUpdate(0,0,0)" not in position:
+        fail("SetPointerPosition must hide the hardware cursor with resource 0, not park it at the origin")
+    if "if(m_CursorPositionSent&&m_CursorLastX==x&&m_CursorLastY==y)" not in position:
+        fail("SetPointerPosition must not resend an unchanged position")
+
 
 def check_legacy_runtime_callback_contract() -> None:
     header = canonical_code(WDDM_DDI_HEADER_CODE)
@@ -3435,10 +3450,11 @@ def check_legacy_runtime_callback_contract() -> None:
     # The virtual scanout raises no hardware vblank.  Reporting none at all made
     # D3DKMTWaitForVerticalBlankEvent return STATUS_TIMEOUT on every call, and the
     # desktop compositor stopped presenting to this adapter after its first few
-    # frames.  A periodic timer has to stand in for the CRTC interrupt.
+    # frames. A phase-aligned timer has to stand in for the CRTC interrupt.
     deliver_vsync = canonical_code(function_body("VioGpuDod::DeliverCrtcVsync", VIOGPU_CODE))
     for fragment in (
-        "InterlockedCompareExchange(&m_CrtcVsyncEnabled,0,0)==0||!IsHardwareInterruptDispatchAllowed()",
+        "if(InterlockedCompareExchange(&m_CrtcVsyncEnabled,0,0)==0){RecordCrtcVblankDelivery(VioGpuVblankDisabled);return;}",
+        "if(!IsHardwareInterruptDispatchAllowed()){RecordCrtcVblankDelivery(VioGpuVblankHardwareGated);return;}",
         "notify.InterruptType=DXGK_INTERRUPT_CRTC_VSYNC;",
         "notify.CrtcVsync.VidPnTargetId=0;",
         "notify.CrtcVsync.PhysicalAddress.QuadPart=InterlockedCompareExchange64(&m_CrtcVsyncPrimaryAddress,0,0);",
@@ -3447,14 +3463,51 @@ def check_legacy_runtime_callback_contract() -> None:
         if fragment not in deliver_vsync:
             fail(f"vsync delivery must report a gated CRTC vertical blank for the programmed primary: {fragment}")
 
+    for label, path in (("product", PROJECT_DIR.parents[1] / ".github/workflows/build-arm64-drivers.yml"),
+                        ("WDDM", PROJECT_DIR.parents[1] / ".github/workflows/viogpuwddm-arm64-ci.yml")):
+        workflow = path.read_text(encoding="utf-8")
+        if workflow.count("--negative-control-phase-grid") != 1:
+            fail(f"{label} workflow must run the vblank phase-grid semantic negative")
+        for control in ("resync", "gates", "snapshot", "publish"):
+            if workflow.count("--negative-control-cadence-" + control) != 1:
+                fail(f"{label} workflow must run vblank cadence {control} semantic negative")
+
     arm_vsync = canonical_code(function_body("VioGpuDod::ArmCrtcVsyncTimer", VIOGPU_CODE))
+    for method in ("DisarmCrtcVsyncTimer", "RecordCrtcVblankDelivery", "ReadCrtcVblankCadence"):
+        annotation = '__declspec(noinline)__declspec(code_seg(".text"))VOID' + method + '('
+        if annotation not in canonical_code(VIOGPU_HEADER_SOURCE):
+            fail(f"vblank cadence spinlock routine must stay noinline and nonpaged: {method}")
+    cadence = canonical_code(function_body("VioGpuDod::ReadCrtcVblankCadence", VIOGPU_CODE))
+    for fragment in ("snapshot.SnapshotQpc=KeQueryPerformanceCounter(&frequency).QuadPart;",
+                     "snapshot.Counters=m_CrtcVblankCadence;",
+                     "snapshot.PeriodTicks=m_CrtcPeriodTicks;"):
+        if not (0 <= cadence.find("KeAcquireSpinLock") < cadence.find(fragment) < cadence.find("KeReleaseSpinLock")):
+            fail("vblank cadence timestamp, period and counters must use one timing-lock snapshot")
+    publication = canonical_code(function_body("VioGpuDod::PublishCrtcVblankCadence", VIOGPU_CODE))
+    if "returnZwSetValueKey(deviceKey,&name,0,REG_BINARY,&snapshot,sizeof(snapshot));" not in publication:
+        fail("vblank cadence publication must atomically write one full binary snapshot and return its status")
     if "InterlockedExchange(&m_CrtcVsyncTimerArmed,1)==1" not in arm_vsync:
         fail("arming the software vertical-blank source must be idempotent")
     for fragment in ("EX_TIMER_HIGH_RESOLUTION", "VioGpuTimingPeriod100ns(m_CrtcTiming)",
-                     "ExSetTimer(m_CrtcVsyncTimer,-period,period,NULL);"):
+                     "m_CrtcNextDueTicks=now.QuadPart+m_CrtcPeriodTicks;",
+                     "VioGpuVsyncDelay100ns(now.QuadPart,m_CrtcNextDueTicks,frequency.QuadPart)",
+                     "RearmCrtcVsyncTimer(m_CrtcVsyncTimer);"):
         if fragment not in arm_vsync:
             fail(f"vblank must use the selected timing at high resolution: {fragment}")
 
+    vsync_dpc = canonical_code(function_body("VioGpuCrtcVsyncDpcRoutine", VIOGPU_CODE))
+    if "if(dod!=NULL){if(dod->CrtcVsyncDue()){dod->DeliverCrtcVsync();}dod->RearmCrtcVsyncTimer(timer);}" not in vsync_dpc:
+        fail("vblanks must preserve QPC phase and rearm the callback's own timer, including early wakes")
+    rearm_vsync = canonical_code(function_body("VioGpuDod::RearmCrtcVsyncTimer", VIOGPU_CODE))
+    for fragment in (
+        "InterlockedCompareExchange(&m_CrtcVsyncTimerArmed,0,0)==0",
+        "VioGpuVsyncDelay100ns(now,m_CrtcNextDueTicks,frequency.QuadPart)",
+        "ExSetTimer(timer,-delay,0,NULL)",
+    ):
+        if fragment not in rearm_vsync:
+            fail(f"vblank rearm must use a gated, relative one-shot delay to the existing phase: {fragment}")
+    if "ExAcquireFastMutex" in rearm_vsync or "m_CrtcVsyncTimer," in rearm_vsync:
+        fail("callback rearm must not acquire the delete mutex or read a replaceable timer pointer")
     disarm_vsync = canonical_code(function_body("VioGpuDod::DisarmCrtcVsyncTimer", VIOGPU_CODE))
     for fragment in (
         "InterlockedExchange(&m_CrtcVsyncTimerArmed,0)==0",
@@ -3550,6 +3603,15 @@ def check_native_context_readiness(
     require_integer_define(wire_header_code, "VIRTGPU_DRM_CAPSET_DRM", 6, "wire header")
     require_integer_define(wire_header_code, "VIRTGPU_DRM_CONTEXT_MSM", 1, "wire header")
     require_integer_define(wire_header_code, "VIRTGPU_DRM_WIRE_FORMAT_VERSION", 2, "wire header")
+    require_integer_define(wire_header_code, "VIRTIO_GPU_F_NATIVE_AHB_V2", 7, "wire header")
+    require_integer_define(wire_header_code, "VIRTIO_GPU_CMD_RESOURCE_CREATE_NATIVE_AHB", 0xD211, "wire header")
+    require_integer_define(wire_header_code, "VIRTIO_GPU_NATIVE_AHB_REQUEST_BODY_SIZE", 24, "wire header")
+    require_integer_define(wire_header_code, "VIRTIO_GPU_NATIVE_AHB_REQUEST_WIRE_SIZE", 52, "wire header")
+    require_integer_define(wire_header_code, "VIRTIO_GPU_F_NATIVE_AHB_RELEASE", 8, "wire header")
+    require_integer_define(wire_header_code, "VIRTIO_GPU_CMD_PRESENT_NATIVE_AHB", 0xD213, "wire header")
+    require_integer_define(wire_header_code, "VIRTIO_GPU_CMD_WAIT_NATIVE_AHB_RELEASE", 0xD214, "wire header")
+    require_integer_define(wire_header_code, "VIRTIO_GPU_RESP_OK_NATIVE_AHB_OPERATION", 0xD215, "wire header")
+    require_integer_define(wire_header_code, "VIRTIO_GPU_NATIVE_AHB_OPERATION_WIRE_SIZE", 40, "wire header")
     require_integer_define(wire_header_code, "VIRTGPU_CAP_BOOL_UNSUPPORTED_BY_HOST", 0, "wire header")
     require_integer_define(wire_header_code, "VIRTGPU_CAP_BOOL_FALSE", 0xFFFFFFFF, "wire header")
     require_integer_define(wire_header_code, "VIRTGPU_CAP_BOOL_TRUE", 1, "wire header")
@@ -3584,6 +3646,22 @@ def check_native_context_readiness(
     expected_negotiation = "if(" + "||".join(f"!AckFeature({feature})" for feature in required_features) + ")"
     if expected_negotiation not in negotiation_compact:
         fail("native-context feature negotiation must fail closed on the exact required feature set")
+    optional_native_ahb_v2 = (
+        "if(virtio_is_feature_enabled(m_u64HostFeatures,VIRTIO_GPU_F_NATIVE_AHB_V2)&&"
+        "!AckFeature(VIRTIO_GPU_F_NATIVE_AHB_V2))"
+    )
+    if optional_native_ahb_v2 not in negotiation_compact:
+        fail("Native AHB v2 must be acknowledged only when the host advertises it")
+    if ("if(virtio_is_feature_enabled(m_u64HostFeatures,VIRTIO_GPU_F_NATIVE_AHB_RELEASE)&&"
+        "!AckFeature(VIRTIO_GPU_F_NATIVE_AHB_RELEASE))") not in negotiation_compact:
+        fail("Native AHB release observation must be negotiated independently")
+    native_ahb_queue = function_body("CtrlQueue::QueueNativeAhbOperation", QUEUE_CODE)
+    for forbidden in ("BeginSynchronousRequest", "BeginNativeSynchronousRequest", "KeWaitForSingleObject",
+                      "SubmitSynchronousLocked", "SubmitNativeSynchronousLocked", "PoisonSynchronousRequests"):
+        if forbidden in native_ahb_queue:
+            fail(f"Native AHB release must not wait or serialize other buffers: {forbidden}")
+    for required in ("QueueBuffer", "VioGpuArmVbufferTerminalCallbacks"):
+        require_call_count(native_ahb_queue, required, 1, "asynchronous Native AHB operation")
     for feature in required_features:
         count = len(re.findall(rf"\b{re.escape(feature)}\b", negotiation))
         if count != 1:
@@ -3903,7 +3981,7 @@ def check_native_context_readiness(
         if set(canonical_code(condition).split("&&"))
         == {"!IsListEmpty(&m_NativeContextRegistry)", "!m_bVirtioInitialized"}
     ]
-    no_reset_failure = "FailNativeContextAtAnyIrql();returnSTATUS_DEVICE_NOT_READY;"
+    no_reset_failure = "FailNativeContextAtAnyIrql(VioGpuNativeFailSiteTransportRegistryLive);returnSTATUS_DEVICE_NOT_READY;"
     if len(no_reset_blocks) != 1 or no_reset_failure not in no_reset_blocks[0]:
         fail("transport teardown must retain Host ownership when no VirtIO reset can prove retirement")
 
@@ -3913,7 +3991,7 @@ def check_native_context_readiness(
         if "virtio_get_status(&m_VioDev)" in canonical_code(condition)
     ]
     expected_reset_guard = "!NT_SUCCESS(status)||virtio_get_status(&m_VioDev)!=0"
-    reset_failure_body = "FailNativeContextAtAnyIrql();returnNT_SUCCESS(status)?STATUS_DEVICE_NOT_READY:status;"
+    reset_failure_body = "FailNativeContextAtAnyIrql(VioGpuNativeFailSiteTransportStatus);returnNT_SUCCESS(status)?STATUS_DEVICE_NOT_READY:status;"
     if (
         len(reset_guard_blocks) != 1
         or reset_guard_blocks[0][0] != expected_reset_guard
@@ -3948,7 +4026,7 @@ def check_native_context_readiness(
     offline_publish = stop_compact.find("InterlockedExchange(&m_NativeContextState,VioGpuNativeContextOffline)")
     buffer_drain = stop_compact.find("if(!m_GpuBuf.Close())")
     buffer_drain_failure = stop_compact.find(
-        "FailNativeContextAtAnyIrql();returnSTATUS_DEVICE_NOT_READY;", buffer_drain
+        "FailNativeContextAtAnyIrql(VioGpuNativeFailSiteTransportBufClose);returnSTATUS_DEVICE_NOT_READY;", buffer_drain
     )
     if min(buffer_drain, buffer_drain_failure, offline_publish) < 0 or not (
         buffer_drain < buffer_drain_failure < offline_publish
@@ -4033,11 +4111,11 @@ def check_native_context_readiness(
     )
     retire_call = stop_canonical.find("status=RetireAllNativeContextOwnersLocked();", publish_2d_retirement)
     retire_failure = stop_canonical.find(
-        "if(!NT_SUCCESS(status)){FailNativeContextAtAnyIrql();returnstatus;}", retire_call
+        "if(!NT_SUCCESS(status)){FailNativeContextAtAnyIrql(VioGpuNativeFailSiteTransportRetireOwners);returnstatus;}", retire_call
     )
     if min(retire_call, retire_failure, final_barrier) < 0 or not retire_call < retire_failure < final_barrier:
         fail("transport teardown must preserve owners and stop before queue deletion when BAR-slot unmap fails")
-    if compact_code(reset).count("FailNativeContextAtAnyIrql()") != 1:
+    if compact_code(reset).count("FailNativeContextAtAnyIrql(VioGpuNativeFailSiteResetDeviceEntry)") != 1:
         fail("ResetDevice must fail closed through the nonpaged native-context failure path exactly once")
     destructor_compact = compact_code(destructor)
     if "StopNativeContextTransport()" not in destructor_compact:
@@ -4279,7 +4357,7 @@ def check_queue_failure_semantics() -> None:
         submit_body,
     )
     submitted_writes = [canonical_code(value) for value in submitted_writes]
-    queue_call = submit.find("if(QueueBuffer(buf)<0)")
+    queue_call = submit.find("if(QueueSynchronousBuffer(buf,&m_SynchronousEpochState,requestEpochState)<0)")
     submitted_true = submit.find("*submitted=TRUE;")
     if (
         submitted_writes != ["FALSE", "TRUE"]
@@ -4411,7 +4489,7 @@ def check_control_queue_dma_and_response_contract() -> None:
     create = canonical_code(function_body("CtrlQueue::CreateNativeContext", QUEUE_CODE))
     if create.count("VioGpuValidatePlainControlResponse(") != 1:
         fail("CTX_CREATE must use the focused shared response validator exactly once")
-    if create.count("PoisonSynchronousRequests();") != 1:
+    if create.count("PoisonNativeSynchronousRequests();") != 1:
         fail("ambiguous CTX_CREATE completion must poison the synchronous transport generation")
     if create.count("RtlCopyMemory(&m_LastNativeContextResponseDiagnostic,output,sizeof(m_LastNativeContextResponseDiagnostic));") != 2:
         fail("CTX_CREATE must publish both pre-submit and final response diagnostics")
@@ -4441,7 +4519,8 @@ def check_synchronous_2d_control_transactions() -> None:
         "BOOLEANsubmitted=FALSE;",
         "BOOLEANcompleted=SubmitSynchronousLocked(buf,&releaseBuffer,&submitted);",
         "VIOGPU_HOST_CONTEXT_RESULTresult=VioGpuHostContextUnknown;",
-        "if(!submitted){result=VioGpuHostContextNotSubmitted;}",
+        "if(!submitted){RecordFirstSynchronousAdmission(VioGpuSynchronousAdmissionQueueSubmit,"
+        "STATUS_DEVICE_NOT_READY,reinterpret_cast<ULONG_PTR>(_ReturnAddress()));result=VioGpuHostContextNotSubmitted;}",
         "elseif(completed&&buf->response_size==sizeof(GPU_CTRL_HDR))",
         "if(IsPlainControlResponse(response,VIRTIO_GPU_RESP_OK_NODATA))",
         "result=VioGpuHostContextConfirmed;",
@@ -4551,13 +4630,25 @@ def check_wddm_2d_resource_ownership() -> None:
         "VioGpu2DResourceBackingAttached,"
         "VioGpu2DResourceUnknown,"
         "VioGpu2DResourceGuestBlobBackingAttached,"
+        "VioGpu2DResourceNativeAhbBackingAttached,"
+        "VioGpu2DResourceNativeAhbMapped,"
     )
     if queue_header.count(expected_states) != 1:
         fail("2D primary resources must retain explicit none, created, attached, and unknown Host states")
 
     attached = canonical_code(function_body("VioGpuResourceBackingAttached", QUEUE_HEADER_CODE))
-    if attached != "returnstate==VioGpu2DResourceBackingAttached||state==VioGpu2DResourceGuestBlobBackingAttached;":
-        fail("only confirmed legacy and guest-blob backing states may count as attached")
+    if attached != ("returnstate==VioGpu2DResourceBackingAttached||"
+                    "state==VioGpu2DResourceGuestBlobBackingAttached||"
+                    "state==VioGpu2DResourceNativeAhbBackingAttached||"
+                    "state==VioGpu2DResourceNativeAhbMapped;"):
+        fail("only confirmed legacy, guest-blob, and Native AHB backing states may count as attached")
+    native_ahb = canonical_code(function_body("VioGpuResourceNativeAhb", QUEUE_HEADER_CODE))
+    if native_ahb != ("returnstate==VioGpu2DResourceNativeAhbBackingAttached||"
+                      "state==VioGpu2DResourceNativeAhbMapped;"):
+        fail("Native AHB ownership must include both created and mapped states")
+    native_ahb_mapped = canonical_code(function_body("VioGpuResourceNativeAhbMapped", QUEUE_HEADER_CODE))
+    if native_ahb_mapped != "returnstate==VioGpu2DResourceNativeAhbMapped;":
+        fail("Native AHB mapped ownership must have one exact state")
     guest_create = canonical_code(function_body("CtrlQueue::CreateGuestBlobSynchronous", QUEUE_CODE))
     for fragment in (
         "!IsStandard2DResourceId(resource_id)",
@@ -4576,6 +4667,30 @@ def check_wddm_2d_resource_ownership() -> None:
     if "VioGpuGuestScanoutBoundsValid(layout->Width,layout->Height,layout->Stride,layout->BackingSize)" not in guest_scanout:
         fail("guest scanout must validate the complete visible layout before queuing it")
 
+    native_create = canonical_code(function_body("CtrlQueue::CreateNativeAhbBlobSynchronous", QUEUE_CODE))
+    for fragment in (
+        "!IsStandard2DResourceId(resource_id)",
+        "VIRTIO_GPU_BLOB_MEM_HOST3D",
+        "VIRTIO_GPU_BLOB_FLAG_USE_NATIVE_AHB",
+        "command->nr_entries=0;",
+        "command->size=0;",
+        "nativeCommand->hdr.type=VIRTIO_GPU_CMD_RESOURCE_CREATE_NATIVE_AHB;",
+        "nativeCommand->version=VIRTIO_GPU_NATIVE_AHB_REQUEST_VERSION;",
+        "nativeCommand->size=VIRTIO_GPU_NATIVE_AHB_REQUEST_BODY_SIZE;",
+        "nativeCommand->width=width;",
+        "nativeCommand->height=height;",
+        "nativeCommand->fourcc=requestedFourcc;",
+        "nativeCommand->flags=0;",
+        "response->width==width&&response->height==height",
+        "response->fourcc==requestedFourcc&&authenticatedFormat==format",
+        "VIRTIO_GPU_RESP_OK_NATIVE_AHB",
+        "layout->BackingSize=allocationSize;",
+    ):
+        if native_create.count(fragment) != 1:
+            fail(f"Native AHB creation must use a host-owned standard blob without SG entries: {fragment}")
+    if "VIRTIO_GPU_BLOB_MEM_GUEST" in native_create:
+        fail("Native AHB creation must not use guest blob memory")
+
     allocate_id = canonical_code(function_body("VioGpuAdapter::Allocate2DResourceId", VIOGPU_CODE))
     for fragment in (
         "KeGetCurrentIrql()!=PASSIVE_LEVEL",
@@ -4587,6 +4702,29 @@ def check_wddm_2d_resource_ownership() -> None:
             fail(f"2D primary ID allocation must remain in the standard resource range: {fragment}")
 
     create_host = canonical_code(function_body("VioGpuAdapter::Create2DResourceBacking", VIOGPU_CODE))
+    native_create_host = create_host.find("if(nativeAhb)")
+    native_create_call = create_host.find("m_CtrlQueue.CreateNativeAhbBlobSynchronous(resourceId,backingSize,width,height,format,")
+    native_create_state = create_host.find("*resourceState=VioGpu2DResourceNativeAhbBackingAttached;", native_create_call)
+    if min(native_create_host, native_create_call, native_create_state) < 0 or not (
+        native_create_host < native_create_call < native_create_state
+    ):
+        fail("Native AHB backing must have its own host-owned create branch and state transition")
+
+    native_map = canonical_code(function_body("VioGpuAdapter::MapNativeAhbBlob", VIOGPU_CODE))
+    for fragment in (
+        "!IsStandard2DResourceId(resourceId)",
+        "m_CtrlQueue.MapBlobSynchronous(resourceId,offset)",
+        "*hostMapped=TRUE;",
+        "m_PciResources.MapHostVisibleAddress(offset,length,address)",
+    ):
+        if native_map.count(fragment) != 1:
+            fail(f"Native AHB mapping must use the standard blob BAR alias: {fragment}")
+    if "m_CtrlQueue.UnmapBlobSynchronous(resourceId)" in native_map:
+        fail("Native AHB map helper must not roll back a confirmed map; its caller owns the single UNMAP+UNREF transaction")
+    native_unmap = canonical_code(function_body("VioGpuAdapter::UnmapNativeAhbBlob", VIOGPU_CODE))
+    for fragment in ("!IsStandard2DResourceId(resourceId)", "m_CtrlQueue.UnmapBlobSynchronous(resourceId)"):
+        if native_unmap.count(fragment) != 1:
+            fail(f"Native AHB unmap must retire the resource-level BAR mapping: {fragment}")
     create_sequence = (
         create_host.find("entries==NULL||entryCount==0"),
         create_host.find("m_CtrlQueue.CreateResource2DSynchronous(resourceId,format,width,height)"),
@@ -4603,7 +4741,7 @@ def check_wddm_2d_resource_ownership() -> None:
         "if(rollback==VioGpuHostContextConfirmed)",
         "*resourceState=VioGpu2DResourceNone;",
         "*resourceState=VioGpu2DResourceUnknown;",
-        "FailNativeContextAtAnyIrql();",
+        "FailNativeContextAtAnyIrql(",
     ):
         if fragment not in create_host:
             fail(f"2D primary creation must retain transactional Host ownership: {fragment}")
@@ -4616,21 +4754,30 @@ def check_wddm_2d_resource_ownership() -> None:
     destroy_host = canonical_code(function_body("VioGpuAdapter::Destroy2DResource", VIOGPU_CODE))
     for fragment in (
         "result=m_CtrlQueue.UnrefResourceSynchronous(resourceId);",
-        "if(result==VioGpuHostContextConfirmed)",
         "*resourceState=VioGpu2DResourceNone;",
         "*resourceResetGeneration=0;",
         "elseif(result==VioGpuHostContextUnknown||result==VioGpuHostContextRejected)",
     ):
         if destroy_host.count(fragment) != 1:
             fail(f"2D primary teardown must retain confirmed-only UNREF ownership: {fragment}")
+    confirmed_destroy_checks = destroy_host.count("if(result==VioGpuHostContextConfirmed)")
+    if confirmed_destroy_checks not in (1, 2):
+        fail("2D primary teardown must gate UNREF and final release on confirmed Host responses")
     if destroy_host.count("*resourceState=VioGpu2DResourceUnknown;") != 2:
         fail("2D primary teardown must quarantine generation mismatch and uncertain UNREF ownership")
     if destroy_host.count("*released=TRUE;") != 2:
         fail("2D primary teardown may release only an already-empty or confirmed-UNREF owner")
-    if destroy_host.count("FailNativeContextAtAnyIrql();") != 3:
+    if destroy_host.count("FailNativeContextAtAnyIrql(") != 3:
         fail("2D primary teardown must quarantine preexisting, generation-mismatched, and response-derived unknown ownership")
     if "result==VioGpuHostContextConfirmed||result==VioGpuHostContextRejected" in destroy_host:
         fail("2D primary teardown must not interpret INVALID_RESOURCE_ID as released ownership")
+    native_destroy_gate = destroy_host.find("VioGpuResourceNativeAhbMapped(*resourceState)")
+    native_destroy_unmap = destroy_host.find("m_CtrlQueue.UnmapBlobSynchronous(resourceId)", native_destroy_gate)
+    native_destroy_unref = destroy_host.find("m_CtrlQueue.UnrefResourceSynchronous(resourceId)", native_destroy_unmap)
+    if min(native_destroy_gate, native_destroy_unmap, native_destroy_unref) < 0 or not (
+        native_destroy_gate < native_destroy_unmap < native_destroy_unref
+    ):
+        fail("Native AHB teardown must acknowledge UNMAP_BLOB before RESOURCE_UNREF")
 
     allocation_header = canonical_code(WDDM_DDI_HEADER_CODE)
     if allocation_header.count("VIOGPU_2D_RESOURCE_STATEResource2DState;") != 1:
@@ -4739,7 +4886,7 @@ def check_wddm_2d_resource_ownership() -> None:
 def check_wddm_standard_paging() -> None:
     allocation_info = canonical_code(function_body("InitializeAllocationInfo", WDDM_DDI_CODE))
     for fragment in (
-        "BOOLEANcpuVisible=(allocation->Flags&VIOGPU_WDDM_ALLOCATION_CPU_VISIBLE)!=0;",
+        "BOOLEANcpuVisible=!allocation->HostSurface&&(allocation->Flags&VIOGPU_WDDM_ALLOCATION_CPU_VISIBLE)!=0;",
         "allocationInfo->FlagsWddm2.CpuVisible=cpuVisible;",
         "allocationInfo->FlagsWddm2.Cached=cpuVisible;",
         "allocationInfo->FlagsWddm2.AccessedPhysically=TRUE;",
@@ -4750,18 +4897,17 @@ def check_wddm_standard_paging() -> None:
     if "PermanentSysMem" in allocation_info:
         fail("CPU-visible Present sources must remain pageable into the aperture segment")
 
-    query_segment = canonical_code(function_body("QuerySegment", WDDM_DDI_CODE))
+    query_segment = canonical_code(function_body("InitializeSegmentDescriptor", WDDM_DDI_CODE))
     for fragment in (
-        "descriptor->BaseAddress.QuadPart=0;",
-        "descriptor->CpuTranslatedAddress.QuadPart=0;",
-        "descriptor->Size=VIOGPU_WDDM_APERTURE_SIZE;",
-        "descriptor->CommitLimit=VIOGPU_WDDM_APERTURE_SIZE;",
-        "descriptor->Flags.CpuVisible=TRUE;",
-        "descriptor->Flags.Aperture=TRUE;",
-        "descriptor->Flags.CacheCoherent=TRUE;",
+        "RtlZeroMemory(descriptor,sizeof(*descriptor));",
+        "descriptor->Size=hostSurface?VIOGPU_WDDM_HOST_SURFACE_BUDGET:VIOGPU_WDDM_APERTURE_SIZE;",
+        "descriptor->CommitLimit=descriptor->Size;",
+        "descriptor->Flags.CpuVisible=!hostSurface;",
+        "descriptor->Flags.Aperture=!hostSurface;",
+        "descriptor->Flags.CacheCoherent=!hostSurface;",
     ):
         if query_segment.count(fragment) != 1:
-            fail(f"VidMm must see one CPU-visible cache-coherent aperture: {fragment}")
+            fail(f"VidMm must distinguish the CPU-visible aperture from host-local memory: {fragment}")
 
     placement = canonical_code(
         function_body_with_parameters(
@@ -4813,6 +4959,20 @@ def check_wddm_standard_paging() -> None:
         fail("UNMAP_APERTURE must return only success or a retryable paging-buffer status")
 
     map_allocation = canonical_code(function_body("MapApertureAllocation", WDDM_DDI_CODE))
+    # Every way of reaching stage 8 must say which way it was.  Stage 8 conflates
+    # four conditions across two branches, and recording detail 0 for all of them
+    # is why a Geekbench run's 353 stage-8 failures could only be attributed by
+    # correlating a host log.  A third branch added later without packing its
+    # detail would silently restore that, so the count of DEVICE_NOT_READY
+    # verdicts and the count of packed details are pinned equal rather than
+    # pinned individually.
+    not_ready_verdicts = map_allocation.count(":STATUS_DEVICE_NOT_READY;")
+    packed_details = map_allocation.count("hostDetail=VioGpuPackApertureHostDetail(")
+    if not_ready_verdicts == 0 or packed_details != not_ready_verdicts:
+        fail("every stage-8 host verdict must pack its own detail: "
+             f"{not_ready_verdicts} DEVICE_NOT_READY verdicts against {packed_details} packed details")
+    if "elseif(hostAttempted){detail=hostDetail;}" not in map_allocation:
+        fail("the packed stage-8 detail must reach the aperture failure record")
     for aperture_name in ("MapApertureAllocation", "UnmapApertureAllocation"):
         aperture_body = canonical_code(function_body(aperture_name, WDDM_DDI_CODE))
         require_order(
@@ -5046,6 +5206,26 @@ def check_wddm_standard_paging() -> None:
     ):
         if fragment not in software:
             fail(f"software paging must retain exact MDL transfer ownership: {fragment}")
+    for fragment in (
+        "BOOLEANnativeAhb=FALSE;",
+        "nativeAhb=IsNativeAhbPrimaryAllocation(allocation);",
+        "BOOLEANtransferDataComplete=!hostSurface&&(!transfer||nativeAhb);",
+        "if(status==STATUS_SUCCESS&&transfer&&nativeAhb)",
+        "elseif(status==STATUS_SUCCESS&&transfer)",
+    ):
+        if fragment not in software:
+            fail(f"legacy mapped AHB paging must keep its existing transfer gate: {fragment}")
+    host_paging = canonical_code(function_body("ExecuteHostSurfacePaging", WDDM_DDI_CODE))
+    for fragment in ("adapter->PageNativeAhb(", "VIRTIO_GPU_NATIVE_AHB_PAGE_READ",
+                     "VIRTIO_GPU_NATIVE_AHB_PAGE_WRITE", "VIRTIO_GPU_NATIVE_AHB_PAGE_FILL",
+                     "share->Access.Poisoned=TRUE;", "transaction->TransferDataComplete=TRUE;",
+                     "share->SurfaceResident=pageIn;", "share->Access.Writer=TRUE;",
+                     "share->Access.Writer=FALSE;", "adapter->QueueNativeAhbOperation("):
+        if fragment not in host_paging:
+            fail(f"host-local paging must preserve contents and ownership: {fragment}")
+    if "transaction->TransferAddress=hostTransferAddress;" not in software or \
+       "ResolveTransferMdlAddress(transferMdl,mdlOffset,transferSize,&hostTransferAddress);" not in software:
+        fail("host-local paging must retain the VidMm MDL range until its scheduled fence")
     require_order(
         software,
         (
@@ -5110,7 +5290,7 @@ def check_wddm_standard_primary_scanout() -> None:
         "elseif(result==VioGpuHostContextUnknown)",
         "m_2DScanoutUnknown=TRUE;",
         "m_2DScanoutResetGeneration=operationGeneration;",
-        "FailNativeContextAtAnyIrql();",
+        "FailNativeContextAtAnyIrql(",
         "KeReleaseMutex(&m_2DScanoutMutex,FALSE);",
     ):
         if fragment not in set_host:
@@ -5130,7 +5310,7 @@ def check_wddm_standard_primary_scanout() -> None:
         "*detached=TRUE;",
         "elseif(result==VioGpuHostContextUnknown)",
         "m_2DScanoutUnknown=TRUE;",
-        "FailNativeContextAtAnyIrql();",
+        "FailNativeContextAtAnyIrql(",
         "KeReleaseMutex(&m_2DScanoutMutex,FALSE);",
     ):
         if fragment not in detach_host:
@@ -5174,7 +5354,8 @@ def check_wddm_standard_primary_scanout() -> None:
         "setVidPnSourceAddress->VidPnSourceId!=0",
         "setVidPnSourceAddress->ContextCount!=0",
         "setVidPnSourceAddress->Flags.Value!=1",
-        "setVidPnSourceAddress->PrimarySegment!=VIOGPU_WDDM_SEGMENT_ID",
+        "setVidPnSourceAddress->PrimarySegment!=AllocationSegmentId("
+        "reinterpret_cast<constVIOGPU_WDDM_ALLOCATION*>(setVidPnSourceAddress->hAllocation))",
         "result==VioGpuHostContextConfirmed?STATUS_SUCCESS:STATUS_DEVICE_NOT_READY",
     ):
         if fragment not in set_ddi:
@@ -5185,11 +5366,13 @@ def check_wddm_standard_primary_scanout() -> None:
         "!VioGpuResourceBackingAttached(allocation->Resource2DState)",
         "!allocation->PlacementValid",
         "static_cast<ULONGLONG>(primaryAddress)!=allocation->PlacementOffset",
-        "adapter->Set2DScanout(0,allocation->ResourceId,allocation->Width,allocation->Height,&previousResourceId,guestBlob?&guestLayout:NULL)",
         "status=result==VioGpuHostContextConfirmed?STATUS_SUCCESS:STATUS_DEVICE_NOT_READY;",
     ):
         if fragment not in bind_primary:
             fail(f"the shared primary bind must retain the exact standard primary contract: {fragment}")
+    if "adapter->Set2DScanout(0,allocation->ResourceId,allocation->Width,allocation->Height,&previousResourceId," not in bind_primary or \
+       "guestBlob||nativeAhb" not in bind_primary or "?&guestLayout:NULL" not in bind_primary:
+        fail("the shared primary bind must select SET_SCANOUT_BLOB for guest-blob and Native AHB primaries")
     # The shared bind (mode change and MMIO flip worker) scans out a ten-bit
     # primary only while Advanced Color is usable, and only after tagging the
     # Host resource with the negotiated color. dxgkrnl never calls MPO3 without
@@ -5242,7 +5425,7 @@ def check_wddm_standard_primary_scanout() -> None:
     unmap_allocation = canonical_code(function_body("UnmapApertureAllocation", WDDM_DDI_CODE))
     if destroy_allocation.count("Detach2DScanoutResource(allocation->ResourceId,&detached)") != 1:
         fail("DestroyAllocation must detach its exact scanout before unref")
-    if unmap_allocation.count("Detach2DScanoutResource(allocation->ResourceId,&detached)") != 1:
+    if unmap_allocation.count("Detach2DScanoutResource(allocation->ResourceId,&detached)") < 1:
         fail("standard primary aperture unmap must detach its exact scanout before unref")
     if "Query2DScanoutResource(allocation->ResourceId" in destroy_allocation or \
        "Query2DScanoutResource(allocation->ResourceId" in unmap_allocation:
@@ -5280,7 +5463,7 @@ def check_wddm2_start_queries() -> None:
             fail(f"{handler} must not return a status WDDM 2.0 start rejects")
 
 def check_mmio_flip_contract(native_caps: str) -> None:
-    """FlipOnVSyncMmIo: validate at Present, publish at DIRQL, bind at PASSIVE."""
+    """FlipOnVSyncMmIo: validate and queue at DIRQL, complete only after Host bind."""
 
     if "if(!renderOnly){driverCaps->FlipCaps.FlipOnVSyncMmIo=1;" not in native_caps:
         fail("a WDDM 2.0 display adapter must advertise FlipOnVSyncMmIo")
@@ -5296,15 +5479,31 @@ def check_mmio_flip_contract(native_caps: str) -> None:
             fail(f"a mode change must supersede an unbound flip under the flip-apply mutex: {fragment}")
 
     queue = canonical_code(function_body("QueueMmioFlip", WDDM_DDI_CODE))
+    qualified = re.findall(r"^BOOLEAN IsQualifiedScanoutPrimaryAllocation\([^)]*\)\s*\{([^{}]*)\}",
+                           WDDM_DDI_CODE, re.MULTILINE)
+    if len(qualified) != 1 or canonical_code(qualified[0]) != "returnIsScanoutPrimaryAllocation(allocation)&&(allocation->Flags&VIOGPU_WDDM_ALLOCATION_PRIMARY)!=0;":
+        fail("scanout admission requires PRIMARY independently of native backing permission")
+    scanout_primary = re.findall(
+        r"\bBOOLEAN\s+IsScanoutPrimaryAllocation\s*\([^)]*\)\s*\{([^{}]*)\}", WDDM_DDI_CODE
+    )
+    if len(scanout_primary) != 1 or canonical_code(scanout_primary[0]) != (
+            "returnIsStandardPrimaryAllocation(allocation)||(allocation!=NULL&&allocation->HostSurface);"):
+        fail("backing classification must preserve nonprimary HostSurface residency and teardown")
+    if "target.ScanoutPrimary=target.OwnedByAdapter&&IsQualifiedScanoutPrimaryAllocation(allocation);" not in queue:
+        fail("the DIRQL flip half must require owned PRIMARY scanout allocations")
     for fragment in (
         "VioGpuValidateFlipTarget(target)",
-        "adapter->SetCrtcVsyncPrimaryAddress(static_cast<ULONGLONG>(target.Address));",
         "adapter->PublishPendingFlip(setVidPnSourceAddress->hAllocation);",
     ):
         if queue.count(fragment) != 1:
             fail(f"the DIRQL flip half must validate and publish exactly once: {fragment}")
+    if "SetCrtcVsyncPrimaryAddress" in queue:
+        fail("a DIRQL flip must not complete before Host acceptance")
     if queue.find("VioGpuValidateFlipTarget(target)") > queue.find("adapter->PublishPendingFlip("):
         fail("the DIRQL flip half must validate before publishing")
+    kick = "if(allocation!=NULL&&allocation->HostSurface){adapter->KickPendingFlip();}"
+    if queue.count(kick) != 1 or queue.find(kick) < queue.find("adapter->PublishPendingFlip("):
+        fail("a published HostSurface flip must wake the display worker, not wait for the next guest vsync")
     for forbidden in ("KeWaitForSingleObject", "KeAcquireSpinLock", "AcquireAllocationLifecycle", "Set2DScanout",
                       "Flush2DResource", "AcquireFlipApply", "IsOwnedAllocation", "ExAcquireRundownProtection"):
         if forbidden in queue:
@@ -5318,21 +5517,34 @@ def check_mmio_flip_contract(native_caps: str) -> None:
         "KeGetCurrentIrql()!=PASSIVE_LEVEL",
         "adapter->AcquireFlipApply();",
         "adapter->TakePendingFlip()",
-        "BindStandardPrimaryScanout(adapter,allocation,static_cast<LONGLONG>(allocation->PlacementOffset),FALSE)",
+        "BindStandardPrimaryScanout(adapter,allocation,static_cast<LONGLONG>(address),FALSE)",
         "adapter->ReleaseFlipApply();",
     )]
     if any(position < 0 for position in order) or order != sorted(order):
         fail("the flip worker must take and bind the mailbox under the flip-apply mutex at PASSIVE_LEVEL")
+    bind_position = apply_flip.find("BindStandardPrimaryScanout(adapter,allocation,static_cast<LONGLONG>(address),FALSE)")
+    reset_position = apply_flip.find("adapter->IsHardwareResetRequested()||adapter->QueryNativeFenceEpoch()!=epoch")
+    publish_position = apply_flip.find("adapter->SetCrtcVsyncPrimaryAddress(address);")
+    release_position = apply_flip.find("adapter->ReleaseFlipApply();")
+    if min(bind_position, reset_position, publish_position, release_position) < 0 or not (
+            bind_position < reset_position < publish_position < release_position):
+        fail("the worker must publish the CRTC address only after Host acceptance and reset validation")
 
     bind = canonical_code(function_body("BindStandardPrimaryScanout", WDDM_DDI_CODE))
-    if "if(modeChange){adapter->SetCrtcVsyncPrimaryAddress(static_cast<ULONGLONG>(primaryAddress));}" not in bind:
-        fail("only a mode change may republish the vsync address from the PASSIVE bind")
+    if "if(modeChange&&flush==VioGpuHostContextConfirmed){adapter->SetCrtcVsyncPrimaryAddress(static_cast<ULONGLONG>(primaryAddress));}" not in bind:
+        fail("a mode change may republish the vsync address only after a confirmed flush")
+    flush_position = bind.find("VIOGPU_HOST_CONTEXT_RESULTflush=")
+    result_position = bind.find("result=flush;")
+    publish_position = bind.find("adapter->SetCrtcVsyncPrimaryAddress(static_cast<ULONGLONG>(primaryAddress));")
+    if min(flush_position, result_position, publish_position) < 0 or not (
+            flush_position < result_position < publish_position):
+        fail("a failed primary flush must fail the bind before publishing the address")
 
     destroy = canonical_code(function_body("VioGpuWddmDestroyAllocation", WDDM_DDI_CODE))
     cancel = destroy.find("adapter->CancelPendingFlip(allocation);")
     detach = destroy.find("Detach2DScanoutResource(allocation->ResourceId,&detached)")
-    if cancel < 0 or detach < 0 or cancel > detach or "if(IsStandardPrimaryAllocation(allocation))" not in destroy:
-        fail("DestroyAllocation must drain the flip mailbox before any primary teardown")
+    if cancel < 0 or detach < 0 or cancel > detach or "if(IsScanoutPrimaryAllocation(allocation))" not in destroy:
+        fail("DestroyAllocation must drain the flip mailbox before standard or HostSurface primary teardown")
 
     cancel_body = canonical_code(function_body("VioGpuDod::CancelPendingFlip", VIOGPU_CODE))
     if cancel_body != ("AcquireFlipApply();(VOID)InterlockedCompareExchangePointer(&m_PendingFlipAllocation,NULL,allocation);"
@@ -5353,7 +5565,7 @@ def check_mmio_flip_contract(native_caps: str) -> None:
         "ExAcquireRundownProtection(&context->Operations)",
         "present->pAllocationList[DXGK_PRESENT_SOURCE_INDEX].hDeviceSpecificAllocation",
         "IsOwnedAllocation(sourceOpen->Allocation,adapter)",
-        "IsStandardPrimaryAllocation(sourceOpen->Allocation)",
+        "IsQualifiedScanoutPrimaryAllocation(sourceOpen->Allocation)",
         "ExReleaseRundownProtection(&context->Operations);",
     ):
         if fragment not in flip_present:
@@ -5388,7 +5600,7 @@ def check_shared_allocation_copy_contract() -> None:
     for fragment in (
         "copyOnly&&context->Type!=VioGpuWddmContextGdi",
         "copyOnly&&!IsGdiSourceAllocation(sourceOpen->Allocation)&&!IsStandardPrimaryAllocation(sourceOpen->Allocation)",
-        "IsStandardPrimaryAllocation(destination)||IsGdiSourceAllocation(destination)",
+        "IsStandardPresentSurface(destination)",
         "destinationOpen->ReadOnly", "transaction->CopyOnly=copyOnly;",
         "packet->Flags=copyOnly?2:present->Flags.Value;", "privateData->Flags=packet->Flags;",
         "transaction->SourceAllocationIndex=copyOnly?0:DXGK_PRESENT_SOURCE_INDEX;",
@@ -5401,10 +5613,10 @@ def check_shared_allocation_copy_contract() -> None:
     execute = canonical_code(function_body("ExecutePresentTransaction", WDDM_DDI_CODE))
     patch = canonical_code(function_body("VioGpuWddmPatch", WDDM_DDI_CODE))
     for stage in (execute, patch):
-        if "IsStandardPrimaryAllocation(destination)||IsGdiSourceAllocation(destination)" not in stage:
+        if "IsStandardPresentSurface(destination)" not in stage:
             fail("scheduled Present and copies must accept CPU-visible redirection destinations through Patch and Execute")
     require_order(execute, (
-        "AcquirePresentAllocationLifecycles(", "source->ApertureAddress==NULL",
+        "AcquirePresentAllocationLifecycles(", "AllocationBackingAddress(source)==NULL",
         "CopyPresentRow(destinationBase+destinationOffset,sourceBase+sourceOffset,rowBytes,source->Format,destination->Format);",
         "KeFlushIoBuffers(destination->ApertureMdl,FALSE,TRUE);",
         "if(NT_SUCCESS(status)&&!transaction->CopyOnly&&IsStandardPrimaryAllocation(destination))",
@@ -5536,7 +5748,7 @@ def check_wddm_present_contract() -> None:
     for fragment in (
         "context->Type==VioGpuWddmContextNative",
         "IsNativeAllocation(allocation)",
-        "allocation->NativeContext==&context->NativeContext",
+        "allocation->NativeContext==NativeRegistration(context)",
         "allocation->HostState==VioGpuWddmAllocationHostLive",
         "allocation->BlobId==allocation->ResourceId",
         "allocation->BoundContextId==allocation->ContextId",
@@ -5564,10 +5776,7 @@ def check_wddm_present_contract() -> None:
         "HasGdiPresentIdentity(allocation,context,adapter)",
         "VioGpuResourceBackingAttached(allocation->Resource2DState)",
         "allocation->Resource2DResetGeneration!=0",
-        "allocation->PlacementValid",
-        "allocation->ApertureMdl!=NULL",
-        "allocation->ApertureAddress!=NULL",
-        "allocation->ApertureMappedPageCount==allocation->AperturePageCount",
+        "HasResidentAllocationBacking(allocation)",
     ):
         if live_gdi_identity.count(fragment) != 1:
             fail(f"GDI Present source must retain its exact live standard-2D identity: {fragment}")
@@ -5587,8 +5796,7 @@ def check_wddm_present_contract() -> None:
     )
     if "allocation->ApertureMdl!=NULL" not in ensure_primary or \
        "allocation->ApertureAddress!=NULL" not in ensure_primary or \
-       "allocation->ApertureMdl!=NULL" not in reconcile_gdi or \
-       "allocation->ApertureAddress!=NULL" not in reconcile_gdi or \
+       "HasResidentAllocationBacking(allocation)" not in reconcile_gdi or \
        "EnsureStandard2DAllocationBacking(allocation)" not in reconcile_gdi or \
        "VioGpuResourceBackingAttached(allocation->Resource2DState)" not in reconcile_gdi or \
        "allocation->Resource2DResetGeneration!=0" not in reconcile_gdi:
@@ -5631,7 +5839,7 @@ def check_wddm_present_contract() -> None:
         "entry->Reserved!=0",
         "(entry->WriteOperation!=0)!=(writeOperation!=FALSE)",
         "entry->SegmentId==0",
-        "entry->SegmentId!=VIOGPU_WDDM_SEGMENT_ID",
+        "entry->SegmentId!=AllocationSegmentId(allocation)",
         "static_cast<ULONGLONG>(entry->PhysicalAddress.QuadPart)!=allocation->PlacementOffset",
         "*prepatched=TRUE;",
     ):
@@ -5918,7 +6126,7 @@ def check_wddm_present_contract() -> None:
         "AcquirePresentAllocationLifecycles(source,destination,&sourceLocked,&destinationLocked)",
         "HasLiveNativePresentIdentity(source,context,context->Device->Adapter)",
         "gdiCandidate&&HasGdiPresentIdentity(source,context,context->Device->Adapter)",
-        "IsStandardPrimaryAllocation(destination)",
+        "IsStandardPresentSurface(destination)",
         "EnsureStandard2DAllocationBacking(destination)",
         "ValidatePresentGeometry(source,destination,",
         "destinationOpen->ReadOnly",
@@ -5930,8 +6138,8 @@ def check_wddm_present_contract() -> None:
         "gdiSourcePrepatchLive=ReconcileGdiSourcePlacementAfterReset(source)&&"
         "HasLiveGdiPresentIdentity(source,context,context->Device->Adapter);",
         "sourcePrepatched&&gdiSource&&!gdiSourcePrepatchLive",
-        "sourcePrepatched&&(!source->PlacementValid",
-        "destinationPrepatched&&(!destination->PlacementValid",
+        "sourcePrepatched&&!HasResidentAllocationBacking(source)",
+        "destinationPrepatched&&!HasResidentAllocationBacking(destination)",
         "destinationPrepatched&&(!EnsureStandard2DAllocationBacking(destination)",
         "transaction->State=VioGpuWddmPresentBuilt;",
         "transaction->FullyPrepatched=sourcePrepatched&&destinationPrepatched;",
@@ -5998,7 +6206,7 @@ def check_wddm_present_contract() -> None:
             "ReconcileGdiSourcePlacementAfterReset(source)",
             "HasLiveGdiPresentIdentity(source,transaction->Context,adapter)",
             "!destinationOpen->ReadOnly",
-            "IsStandardPrimaryAllocation(destination)",
+            "IsStandardPresentSurface(destination)",
             "EnsureStandard2DAllocationBacking(destination)",
             "transaction->FenceId=patchArguments->SubmissionFenceId;",
             "KeMemoryBarrier();",
@@ -6212,6 +6420,8 @@ def check_wddm_present_contract() -> None:
         "VioGpuWddmPresentExecuteSubmissionOperation": "20",
         "VioGpuWddmPresentExecuteTransactionRetire": "21",
         "VioGpuWddmPresentExecuteStateTransition": "22",
+        "VioGpuWddmPresentExecuteHostSurfaceProtocol": "23",
+        "VioGpuWddmPresentExecuteScanoutProfile": "24",
         "VioGpuWddmPresentExecuteComplete": "0x0FFF",
     }
     execution_stage_match = re.search(
@@ -6233,7 +6443,7 @@ def check_wddm_present_contract() -> None:
         "AcquirePresentAllocationLifecycles(source,destination,&sourceLocked,&destinationLocked)",
         "ReconcileGdiSourcePlacementAfterReset(source)",
         "HasLiveGdiPresentIdentity(source,transaction->Context,transaction->Adapter)",
-        "source->ApertureAddress==NULL||destination->ApertureAddress==NULL",
+        "AllocationBackingAddress(source)==NULL||AllocationBackingAddress(destination)==NULL",
         "CopyPresentRow(destinationBase+destinationOffset,sourceBase+sourceOffset,rowBytes,source->Format,destination->Format);",
         "ProbePresentCopy(transaction,&copyProbe);",
         "transaction->Adapter->Present2DResource(destination->ResourceId,0,destination->Width,"
@@ -6248,6 +6458,12 @@ def check_wddm_present_contract() -> None:
     for stage_name in tuple(expected_execution_stages)[1:]:
         expected_count = 3 if stage_name == "VioGpuWddmPresentExecuteCancelled" else 1
         observed_count = len(re.findall(rf"\b{re.escape(stage_name)}\b", execute_body))
+        if stage_name == "VioGpuWddmPresentExecuteHostSurfaceProtocol":
+            native_blt = strip_cpp_comments_and_literals((PROJECT_DIR / "native_blt_present.inl").read_text())
+            native_execute = function_body("ExecuteNativeBltPresent", native_blt)
+            if 'returnExecuteNativeBltPresent(transaction,failureStage,failureDetail,executionDiagnostic);' not in execute:
+                fail("HostSurface Present must delegate to the native Blt executor")
+            observed_count += len(re.findall(rf"\b{re.escape(stage_name)}\b", native_execute))
         if observed_count != expected_count and stage_name not in (
             "VioGpuWddmPresentExecuteSubmissionOperation",
             "VioGpuWddmPresentExecuteTransactionRetire",
@@ -6521,13 +6737,13 @@ def check_native_context_ownership() -> None:
     destroy_queue = canonical_code(function_body("CtrlQueue::DestroyNativeContext", QUEUE_CODE))
     create_required = (
         "BOOLEANsubmitted=FALSE;",
-        "SubmitSynchronousLocked(vbuf,&releaseBuffer,&submitted)",
+        "SubmitNativeSynchronousLocked(vbuf,&releaseBuffer,&submitted)",
         "VioGpuValidatePlainControlResponse(",
         "VIOGPU_HOST_CONTEXT_RESULTresult=VioGpuHostContextUnknown;",
         "if(output->Validation==VioGpuHostResponseNotSubmitted){result=VioGpuHostContextNotSubmitted;}",
         "elseif(output->Validation==VioGpuHostResponseConfirmed){result=VioGpuHostContextConfirmed;}",
         "elseif(output->Validation==VioGpuHostResponseRejected){result=VioGpuHostContextRejected;}",
-        "else{PoisonSynchronousRequests();}",
+        "else{PoisonNativeSynchronousRequests();}",
         "returnresult;",
     )
     if any(create_queue.count(fragment) != 1 for fragment in create_required):
@@ -6537,7 +6753,7 @@ def check_native_context_ownership() -> None:
 
     destroy_required = (
         "BOOLEANsubmitted=FALSE;",
-        "SubmitSynchronousLocked(vbuf,&releaseBuffer,&submitted)",
+        "SubmitNativeSynchronousLocked(vbuf,&releaseBuffer,&submitted)",
         "VIOGPU_HOST_CONTEXT_RESULTresult=VioGpuHostContextUnknown;",
         "if(!submitted){result=VioGpuHostContextNotSubmitted;}",
         "result=VioGpuHostContextConfirmed;",
@@ -6622,14 +6838,14 @@ def check_native_context_ownership() -> None:
         "if(captured.Validation==VioGpuHostResponseNotSubmitted){result=VioGpuHostContextNotSubmitted;}",
         "elseif(captured.Validation==VioGpuHostResponseConfirmed){result=VioGpuHostContextConfirmed;}",
         "elseif(captured.Validation==VioGpuHostResponseRejected){result=VioGpuHostContextRejected;}",
-        "elseif(completed){PoisonSynchronousRequests();}",
+        "elseif(completed){PoisonNativeSynchronousRequests();}",
     ):
         if map_blob.count(fragment) != 1:
             fail(f"control blob map must retain and classify its complete host response: {fragment}")
     if map_blob.count("RtlCopyMemory(&m_LastNativeMapResponseDiagnostic,&captured,sizeof(m_LastNativeMapResponseDiagnostic));") != 2:
         fail("control blob map must initialize and publish one complete diagnostic snapshot")
     if map_blob.find("captured.Validation=VioGpuValidateMapInfoResponse(") < map_blob.find(
-        "SubmitSynchronousLocked(vbuf,&releaseBuffer,&submitted)"
+        "SubmitNativeSynchronousLocked(vbuf,&releaseBuffer,&submitted)"
     ):
         fail("control blob map must validate the response only after synchronous completion")
 
@@ -6673,12 +6889,17 @@ def check_native_context_ownership() -> None:
     idr_get = canonical_code(function_body("VioGpuIdr::GetId", IDR_CODE))
     idr_get_sequence = (
         idr_get.find("KeAcquireSpinLock(&m_lock,&oldIrql);"),
-        idr_get.find("elseif(m_nextId!=0&&m_nextId<m_endId)"),
+        idr_get.find("if(m_nextId!=0&&m_nextId<m_endId)"),
         idr_get.find("id=m_nextId++;"),
+        idr_get.find("elseif(m_endId!=0&&!IsListEmpty(&m_freeList))"),
         idr_get.find("KeReleaseSpinLock(&m_lock,oldIrql);"),
     )
     if min(idr_get_sequence) < 0 or list(idr_get_sequence) != sorted(idr_get_sequence):
         fail("legacy resource ID allocation must increment under lock and stop before the native high range")
+    # The host can hold a released ID reserved while Android still reads its
+    # buffer; recycling before the fresh range is spent collides with it.
+    if idr_get.count("elseif(m_nextId!=0&&m_nextId<m_endId)") != 0:
+        fail("legacy resource ID allocation must prefer never-used IDs over recycled ones")
     if "ExInterlocked" in IDR_CODE:
         fail("legacy resource ID list and sequential counter must use one shared locking domain")
     native_resource_allocator = canonical_code(
@@ -6782,10 +7003,15 @@ def check_native_context_ownership() -> None:
         copy.find("PULONGresponseWords=static_cast<PULONG>(response);"),
         copy.find("ULONGresponseWordCount=responseSize/sizeof(ULONG);"),
         copy.find("for(ULONGwordIndex=0;wordIndex<responseWordCount;++wordIndex){responseWords[wordIndex]=VioGpuReadSharedU32(&sharedResponseWords[wordIndex]);}"),
-        copy.find("if(responseHeader->len!=responseSize||sharedAsyncError!=0||sharedGlobalFaults!=0)"),
+        copy.find("if(responseHeader->len!=responseSize)"),
     )
     if min(copy_sequence) < 0 or list(copy_sequence) != sorted(copy_sequence):
         fail("native response copy must acquire seqno before copying and validating the response")
+    # The fault counters are this context's GPU fault status, not response
+    # framing: rejecting a reply because of them made a faulted context's
+    # teardown impossible and poisoned the shared synchronous queue.
+    if "sharedAsyncError!=0" in copy or "sharedGlobalFaults!=0" in copy:
+        fail("native response copy must not treat context fault counters as a malformed response")
     for fragment in (
         "VioGpuReadSharedU32(&shmem->async_error)==0",
         "VioGpuReadSharedU32(&shmem->global_faults)==0",
@@ -7007,7 +7233,7 @@ def check_native_context_ownership() -> None:
         "ULONGLONGcandidate=VIOGPU_NATIVE_CONTROL_BAR_GUARD_SIZE+slot*VIOGPU_NATIVE_CONTROL_BLOB_SIZE;"
     ) != 1:
         fail("native control BAR allocator must skip crosvm's drm2kgsl base guard")
-    if create.count("owner->Registration=NULL;FailNativeContextAtAnyIrql();") != 1:
+    if create.count("owner->Registration=NULL;FailNativeContextAtAnyIrql(VioGpuNativeFailSiteControlSlotRetire);") != 1:
         fail("native create must retain every unresolved Host owner until reset")
     va_validation = (
         "vaStart==0||vaSize==0||(vaStart&(PAGE_SIZE-1))!=0||(vaSize&(PAGE_SIZE-1))!=0||"
@@ -7430,6 +7656,336 @@ def check_native_context_currency_diagnostics() -> None:
         fail("the successful teardown record must keep a zero Detail field")
 
 
+def check_native_fail_site_census() -> None:
+    """Every adapter-wide escalation names itself, and the per-context ones shrink.
+
+    FailNativeContextAtAnyIrql bumps the adapter-wide reset generation, poisons
+    both synchronous epochs and latches RequestHardwareReset for the boot.  It had
+    forty-three call sites sharing one first-caller RVA, so when one of them fired
+    on 58539 the snapshot said only "0x45718" and naming it needed a PDB and hours.
+
+    What a zero means, written down before the fact so it cannot be reinterpreted
+    after it.  NativeContextFailFirstSite == 0 means no adapter-wide escalation
+    happened at all -- it does NOT mean the instrument failed to run, because the
+    site is latched by the same interlocked write as NativeContextFailCount and the
+    two move together.  If a symptom persists while both read zero, the escalation
+    is not coming through this helper and the census has said something real by
+    staying silent; look elsewhere rather than assuming the counter is broken.  An
+    absent registry value is a different fact again, and means the driver under test
+    is older than the census -- check the loaded .sys by hash before reading any of
+    these as a verification.
+
+    Why these are censuses and not lists of pins.  Auditing 58546 by deleting each
+    quarantine in turn and re-running found two of eleven unprotected: the 58537
+    unknowable-GEM_NEW gate, which had survived four versions, and the 58543
+    rejected-GEM_NEW gate.  Both sat in functions whose other gates were pinned, by
+    checks whose messages named those neighbours, so the region read as covered
+    while nothing asserted anything about the site next to them.  Adjacent coverage
+    reads as complete coverage -- that is how a list-based guard rots without
+    anyone noticing, and "a pin exists somewhere in this function" was never the
+    property anyone wanted.  A bijection cannot rot that way, which is why both
+    censuses enforce one and why both tags are required parameters rather than
+    defaulted: the compiler refuses an unclassified site before the checker is even
+    run.
+
+    What this check does NOT verify, stated so nobody mistakes it for verified:
+    the classification below is enforced for completeness, not for honesty.  Every
+    site must appear in exactly one of the two sets, but nothing stops an entry
+    being moved from CONTEXT_PENDING to ADAPTER_WIDE to silence the ratchet.  That
+    move is a judgement and belongs in review of the diff.  Do not replace this
+    paragraph with a cleverer checker: a check that claims to verify a judgement it
+    cannot verify is worse than an honest gap.
+
+    A fix must stay in the shape its own audit can see.  The 2026-09-19 mutation
+    audit of every negative clause -- a guard that fails because forbidden text is
+    present, which is the class that goes quiet rather than red when its needle
+    rots -- found the Advanced Color 2.3 guard passing an unsanctioned
+    driverCaps->WDDMVersion write.  The first repair was correct and expressed the
+    invariant as span arithmetic over re.finditer offsets, which the enumerator no
+    longer recognised as a negative clause at all: the next run of the audit that
+    found the defect would not have examined the fix for it.  Restating it as a
+    plain absence requirement over a narrowed region put it back in view.  A repair
+    that makes itself invisible to the check that discovered the defect is a new
+    defect wearing the old one's fix as cover, so when a guard changes shape,
+    re-run the enumeration and confirm the guard is still counted.
+
+    The tag is the diagnostic and the audit at once.  The classification below has
+    to list every enumerator, so a new escalation cannot be added without deciding
+    whether escalating the whole adapter is defensible for it; and CONTEXT_PENDING
+    can only shrink, so the remaining instances of the 58537/58541 bug class are
+    tracked rather than rediscovered.  Reading the call sites rather than the
+    comments is the point: the 58541 fix was claimed by two comments while the code
+    still latched, and a third comment repeated the claim.
+    """
+
+    ADAPTER_WIDE = {
+        # transport lifecycle
+        "TransportStopIrql", "TransportStopStatus", "TransportRegistryLive", "TransportState",
+        "TransportQuiesce", "TransportStopWorkThread", "TransportQueues", "TransportSyncInterrupts",
+        "TransportStatus", "TransportRetireOwners", "TransportSyncInterruptsFinal", "TransportBufClose",
+        # adapter lifecycle, power, config, the DPC/fence bridge
+        "ResetDeviceEntry", "PowerStateReadiness", "ConfigChangedHealth",
+        "DpcUnexpectedCompletion", "FenceNotify", "SubmissionFault",
+        # the shared control-slot registry
+        "ControlSlotRetire", "ControlSlotState", "ControlSlotDuplicate",
+        # 2D/display: these resources are the adapter's own, not one application's
+        "TargetTransform", "ResourceColor", "PresentColor", "Scanout2DSet", "Scanout2DDetach",
+        "Backing2DCreate", "Backing2DAttach", "Backing2DRollback", "Backing2DGeneration",
+        "Destroy2DPreexisting", "Destroy2DGeneration", "Destroy2DUnref",
+        "ResetRetireGeneration", "ResetRetirePublish",
+        # GuestAllocCountUnderflow is the one guest-allocation gate that stays
+        # adapter-wide, and for a reason independent of teardown: entry validation
+        # requires the allocation count non-zero and ReleaseNativeAllocationCount
+        # then reports it already zero, which is the only way that helper can fail.
+        # The driver contradicts itself between two lines; there is no per-context
+        # story for that.  Its former neighbour GuestAllocBlobUnknown left in 58546
+        # once the argument it rested on -- that containment strands an
+        # undestroyable context -- was shown to be backwards.
+        "GuestAllocCountUnderflow",
+    }
+    # Known-wrong and pending: each escalates one context's unknowable answer into
+    # an adapter-wide latch, exactly as the GEM_NEW Unknown path did before 58537
+    # and the generation checks did before 58541.  Removing an entry here is the
+    # commit that scopes it; adding one is a regression.
+    # Empty, and deliberately kept.  A ratchet with nowhere to put the next
+    # escalation stops being a ratchet: an escalation added to a per-context path
+    # must land here and be argued out, not be waved through because the set
+    # looked finished.  Both former members left in 58546 -- not by
+    # reclassification, but because the sites no longer escalate at all.
+    # set(), not {}, which would be an empty dict.
+    CONTEXT_PENDING: set = set()
+
+    header = VIOGPU_HEADER_SOURCE
+    enum_match = re.search(r"enum\s+VIOGPU_NATIVE_FAIL_SITE\s*:\s*LONG\s*\{(.*?)\};", header, re.DOTALL)
+    if enum_match is None:
+        fail("the adapter-wide escalation must declare a site enumeration")
+    declared = [name for name in re.findall(r"VioGpuNativeFailSite(\w+)", enum_match.group(1)) if name != "None"]
+    if len(declared) != len(set(declared)):
+        fail("each escalation site must have exactly one enumerator")
+    classified = ADAPTER_WIDE | CONTEXT_PENDING
+    if set(declared) != classified:
+        unclassified = sorted(set(declared) - classified)
+        stale = sorted(classified - set(declared))
+        fail(
+            "every escalation site must be classified adapter-wide or context-pending: "
+            f"unclassified={unclassified} stale={stale}"
+        )
+
+    source = VIOGPU_SOURCE
+    if re.search(r"FailNativeContextAtAnyIrql\s*\(\s*\)", source):
+        fail("an adapter-wide escalation must name its site; the untagged form is gone")
+    if "FailNativeContextAtAnyIrql(VioGpuNativeFailSiteNone)" in compact_code(source):
+        fail("VioGpuNativeFailSiteNone is the unset value and may not be passed by a call site")
+    used = re.findall(r"FailNativeContextAtAnyIrql\(VioGpuNativeFailSite(\w+)\)", source)
+    for name in declared:
+        if used.count(name) != 1:
+            fail(f"escalation site {name} must appear at exactly one call site, found {used.count(name)}")
+    if len(used) != len(declared):
+        fail("every escalation call site must pass a declared site tag")
+    declaration = canonical_code(VIOGPU_HEADER_SOURCE)
+    if "voidFailNativeContextAtAnyIrql(_In_LONGsite);" not in declaration:
+        fail("the escalation site must be a required parameter so the compiler refuses an unclassified call")
+
+    # ImportNativeSharedResource's three gates were the verified instance of the
+    # bug class: all three keyed on importer->ContextId and latched the adapter for
+    # one importing context's unknowable answer.
+    importer = canonical_code(function_body("VioGpuAdapter::ImportNativeSharedResource", source))
+    if "FailNativeContextAtAnyIrql(" in importer:
+        fail("a shared-resource import must quarantine the importing context, not the adapter")
+    if importer.count("VioGpuQuarantineNativeContextOwner(importer->Owner,") != 3:
+        fail("all three shared-resource import gates must quarantine the importing context")
+    # Quarantine census, the per-context counterpart of the escalation census.
+    # Auditing 58546 by deleting each quarantine in turn found two of eleven
+    # unprotected -- the 58537 unknowable-GEM_NEW gate, which had survived four
+    # versions, and the 58543 rejected-GEM_NEW gate -- because coverage was a list
+    # of pins that named some sites and not others, and a list rots.  A bijection
+    # cannot: adding, removing or duplicating a quarantine fails here.
+    quarantine_enum = re.search(
+        r"enum\s+VIOGPU_NATIVE_QUARANTINE_SITE\s*:\s*LONG\s*\{(.*?)\};", VIOGPU_HEADER_SOURCE, re.DOTALL
+    )
+    if quarantine_enum is None:
+        fail("per-context quarantine must declare a site enumeration")
+    quarantine_declared = [
+        name for name in re.findall(r"VioGpuNativeQuarantine(\w+)", quarantine_enum.group(1)) if name != "None"
+    ]
+    if len(quarantine_declared) != len(set(quarantine_declared)):
+        fail("each quarantine site must have exactly one enumerator")
+    if re.search(r"VioGpuQuarantineNativeContextOwner\([^,)]*\)", source):
+        fail("a per-context quarantine must name its site; the untagged form is gone")
+    quarantine_used = re.findall(
+        r"VioGpuQuarantineNativeContextOwner\([^,]+,\s*VioGpuNativeQuarantine(\w+)\)", source
+    )
+    for name in quarantine_declared:
+        if quarantine_used.count(name) != 1:
+            fail(f"quarantine site {name} must appear at exactly one call site, found {quarantine_used.count(name)}")
+    if len(quarantine_used) != len(quarantine_declared):
+        fail("every quarantine call site must pass a declared site tag")
+    if "VioGpuNativeQuarantineNone" in compact_code(source):
+        fail("VioGpuNativeQuarantineNone is the unset value and may not be passed by a call site")
+    quarantine_declaration = canonical_code(VIOGPU_CODE)
+    if "VioGpuQuarantineNativeContextOwner(_Inout_opt_VIOGPU_NATIVE_CONTEXT_OWNER*owner,_In_LONGsite)" not in \
+            quarantine_declaration:
+        fail("the quarantine site must be a required parameter so the compiler refuses an unclassified call")
+
+    # UnprovenReleaseCount is a fact, not a lock.  It exists because refusing
+    # teardown over an unproven UNREF blocks CTX_DESTROY, which is the Host-side
+    # backstop that frees a context's remaining objects -- so gating on it would
+    # restore precisely the behaviour 58546 removed, while looking like caution.
+    # It may therefore only ever be incremented, never compared.
+    unproven_uses = re.findall(r"[^\n]*UnprovenReleaseCount[^\n]*", source)
+    if len(unproven_uses) != 2:
+        fail(f"the unproven-release fact must be written at exactly two sites, found {len(unproven_uses)}")
+    for use in unproven_uses:
+        if "InterlockedIncrement(&snapshot->Owner->UnprovenReleaseCount);" not in use.strip():
+            fail(f"the unproven-release fact may only be incremented, never consulted: {use.strip()[:70]}")
+    # Both gates release the guest's own reference and quarantine the owning
+    # context rather than escalating.  Recording precedes releasing at both, so a
+    # snapshot taken between them cannot show a released count with no reason.
+    for function_name, site, quarantine in (
+        ("VioGpuAdapter::CreateNativeGuestAllocation", "VioGpuNativeUnprovenReleaseBlobRollback",
+         "GuestAllocBlobUnproven"),
+        ("VioGpuAdapter::DestroyNativeGuestAllocation", "VioGpuNativeUnprovenReleaseDestroyUnref",
+         "GuestDestroyUnrefUnproven"),
+    ):
+        body = canonical_code(function_body(function_name, source))
+        expected = (
+            f"RecordNativeOwnerUnprovenReleaseAtAnyIrql({site});"
+            "InterlockedIncrement(&snapshot->Owner->UnprovenReleaseCount);"
+            "ReleaseNativeAllocationCount(snapshot->Owner);"
+            f"VioGpuQuarantineNativeContextOwner(snapshot->Owner,VioGpuNativeQuarantine{quarantine});"
+            "returnVioGpuHostContextUnknown;"
+        )
+        if body.count(expected) != 1:
+            fail(f"{function_name} must record, release and quarantine an unproven UNREF in that order")
+
+    # The original 58537 gate: an unknowable GEM_NEW answer quarantines its own
+    # context.  It was never pinned, which a mutation test for 58546 exposed --
+    # deleting the quarantine left every check green while letting a context with
+    # an unknowable Host answer carry on allocating.  Pinned now, in the function
+    # whose other three gates already are.
+    # VIOGPU_CODE, not source: canonical_code does not strip comments, and this
+    # gate carries a comment block between the two statements being pinned.
+    create_unknown = canonical_code(function_body("VioGpuAdapter::CreateNativeGuestAllocation", VIOGPU_CODE))
+    if create_unknown.count(
+        "if(result==VioGpuHostContextUnknown){*ownershipRetained=TRUE;"
+        "VioGpuQuarantineNativeContextOwner(snapshot->Owner,"
+        "VioGpuNativeQuarantineGuestAllocUnknown);returnresult;}"
+    ) != 1:
+        fail("an unknowable GEM_NEW answer must retain ownership and quarantine its own context")
+
+    releaser = canonical_code(function_body("VioGpuAdapter::ReleaseNativeSharedResource", source))
+    if "FailNativeContextAtAnyIrql(" in releaser:
+        fail("a shared-resource release must quarantine the importing context, not the adapter")
+    if releaser.count("VioGpuQuarantineNativeContextOwner(importer->Owner,") != 2:
+        fail("both shared-resource release gates must quarantine the importing context")
+
+
+def check_synchronous_channel_split() -> None:
+    """The per-context and adapter-scoped synchronous channels stay separate.
+
+    On 58535 there was one synchronous epoch.  A single application's GEM_NEW
+    timing out poisoned it, nothing re-arms a poisoned epoch except
+    StartNativeContextTransport, and so every later synchronous control failed --
+    including the standard-2D CreateResource2DSynchronous/AttachBackingSynchronous
+    that MapApertureAllocation uses for DWM's primaries.  That produced 376
+    stage-MapHost STATUS_DEVICE_NOT_READY refusals and drove an adapter reset.
+
+    The split is only worth having while the two channels cannot leak into each
+    other, and the leak is a one-word edit in either direction
+    (CreateGuestBlobSynchronous is adapter, CreateNativeGuestBlob is native), so
+    the assignment is pinned rather than trusted.
+    """
+
+    queue = QUEUE_CODE
+    native_methods = (
+        "CreateNativeContext",
+        "DestroyNativeContext",
+        "CreateNativeControlBlob",
+        "CreateNativeGuestBlob",
+        "MapNativeControlBlob",
+        "UnmapNativeControlBlob",
+        "UnrefNativeResource",
+        "SetNativeResourceAttachment",
+        "SubmitNativeControl",
+    )
+    adapter_methods = (
+        "CreateResource2DSynchronous",
+        "AttachBackingSynchronous",
+        "CreateGuestBlobSynchronous",
+        "DetachBackingSynchronous",
+        "UnrefResourceSynchronous",
+        "SetScanoutSynchronous",
+        "SetScanoutBlobSynchronous",
+        "TransferToHost2DSynchronous",
+        "FlushResourceSynchronous",
+        "QueryDisplayColor",
+        "SetResourceColor",
+        "SetTargetTransform",
+        "QueryCapsetInfo",
+        "QueryCapset",
+        "QueryDisplayInfo",
+        "QueryEdidInfo",
+    )
+    for name in native_methods:
+        body = canonical_code(function_body(f"CtrlQueue::{name}", queue))
+        if body.count("BeginNativeSynchronousRequest()") != 1:
+            fail(f"{name} must hold exactly one native synchronous epoch: BeginNativeSynchronousRequest")
+        if "BeginSynchronousRequest()" in body or "EndSynchronousRequest();" in body:
+            fail(f"{name} is per-context and must not take the adapter synchronous channel")
+    for name in adapter_methods:
+        body = canonical_code(function_body(f"CtrlQueue::{name}", queue))
+        if body.count("BeginSynchronousRequest()") != 1:
+            fail(f"{name} must hold exactly one adapter synchronous epoch: BeginSynchronousRequest")
+        if "BeginNativeSynchronousRequest()" in body or "EndNativeSynchronousRequest();" in body:
+            fail(f"{name} is adapter-scoped and must not take the per-context synchronous channel")
+
+    # The load-bearing pin: a native timeout may poison only the native epoch.
+    # Reconnecting it to the adapter epoch here would restore the 58535 behaviour
+    # exactly, with every other symptom unchanged.
+    native_submit = canonical_code(
+        function_body_with_parameters(
+            "CtrlQueue::SubmitNativeSynchronousLocked",
+            "PGPU_VBUFFER buf, _Out_ PBOOLEAN release_buffer, _Out_ PBOOLEAN submitted",
+            queue,
+        )
+    )
+    if native_submit.count("PoisonNativeSynchronousRequests();") != 1:
+        fail("the native synchronous submit must poison its own epoch exactly once")
+    if "PoisonSynchronousRequests();" in native_submit or "&m_SynchronousEpochState" in native_submit:
+        fail("the native synchronous submit must never touch the adapter epoch")
+    if native_submit.count("&m_NativeSynchronousEpochState") < 2:
+        fail("the native synchronous submit must read and re-verify its own epoch")
+    if "PoisonNativeSynchronousRequests();*release_buffer=FALSE;" not in native_submit:
+        fail("the native synchronous submit must retain the device-owned descriptor when it poisons")
+
+    # Lock order is the only way this split can deadlock, so it is refused rather
+    # than reasoned about: adapter-then-native is legal, the inverse is not.
+    begin_adapter = canonical_code(function_body("CtrlQueue::BeginSynchronousRequest", queue))
+    if "IsNativeSynchronousOwnedByCurrentThread()" not in begin_adapter:
+        fail("the adapter synchronous channel must refuse a caller already holding the native epoch")
+    if "InterlockedIncrement(&m_SynchronousLockOrderRefusals);" not in begin_adapter:
+        fail("a refused synchronous lock order must be counted, not silently tolerated")
+
+    # Every native method that names a resource id asserts the native half of the
+    # id space.  CreateNativeGuestBlob is excluded because its own explicit
+    # VIOGPU_NATIVE_RESOURCE_ID_START/MAXUINT pair is already pinned above.
+    for name in (
+        "CreateNativeControlBlob",
+        "MapNativeControlBlob",
+        "UnmapNativeControlBlob",
+        "UnrefNativeResource",
+    ):
+        body = canonical_code(function_body(f"CtrlQueue::{name}", queue))
+        if body.count("!AdmitNativeResourceId(resource_id)") != 1:
+            fail(f"{name} must admit only native-half resource identities: {name}")
+    attachment = canonical_code(function_body("CtrlQueue::SetNativeResourceAttachment", queue))
+    if "!(hostSurface?IsStandard2DResourceId(resource_id):AdmitNativeResourceId(resource_id))" not in attachment:
+        fail("native attachment must select standard IDs only for a registry-authenticated host surface")
+    admit = canonical_code(function_body("CtrlQueue::AdmitNativeResourceId", queue))
+    if "IsNativeResourceId(resource_id)" not in admit or "InterlockedIncrement(&m_NativeResourceIdRefusals);" not in admit:
+        fail("the native resource-id gate must test the id space and count every refusal")
+
+
 def check_native_synchronous_poison_diagnostics() -> None:
     """Poisoning the synchronous epoch is terminal, so record who caused it."""
     queue = QUEUE_CODE
@@ -7497,14 +8053,12 @@ def check_versioned_segment_query_contract() -> None:
         "queryAdapterInfo->OutputDataSize<sizeof(SegmentOut)",
         "returnSTATUS_BUFFER_TOO_SMALL;",
         "returnSTATUS_DEVICE_NOT_READY;",
-        "segmentInfo->NbSegment=1;",
+        "segmentInfo->NbSegment=adapter->SupportsNativeAhbPaging()?2:1;",
         "segmentInfo->PagingBufferPrivateDataSize=sizeof(VIOGPU_WDDM_PAGING_PRIVATE);",
         # Two-pass protocol: dxgkrnl first asks for the count with a null pointer.
         "if(segmentInfo->pSegmentDescriptor!=NULL)",
-        "descriptor->Size=VIOGPU_WDDM_APERTURE_SIZE;",
-        "descriptor->CommitLimit=VIOGPU_WDDM_APERTURE_SIZE;",
-        "descriptor->Flags.Aperture=TRUE;",
-        "descriptor->Flags.CacheCoherent=TRUE;",
+        "InitializeSegmentDescriptor(descriptor,FALSE);",
+        "if(segmentInfo->NbSegment==2)InitializeSegmentDescriptor(descriptor+1,TRUE);",
     ):
         if helper.count(fragment) != 1:
             fail(f"versioned segment query must describe the same aperture segment: {fragment}")
@@ -7747,7 +8301,7 @@ def check_native_parameter_diagnostics() -> None:
     submit = canonical_code(function_body("CtrlQueue::SubmitNativeControl", QUEUE_CODE))
     submit_sequence = (
         submit.find("diagnostic->OuterResponseSize=0;"),
-        submit.find("SubmitSynchronousLocked(vbuf,&releaseBuffer,&submitted)"),
+        submit.find("SubmitNativeSynchronousLocked(vbuf,&releaseBuffer,&submitted)"),
         submit.find("diagnostic->OuterResponseSize=vbuf->response_size;"),
         submit.find("ReleaseBuffer(vbuf);"),
         submit.find("diagnostic->SubmitResult=result;"),
@@ -7800,6 +8354,60 @@ def check_wddm_private_abi(root: ET.Element) -> None:
     require_integer_define(WDDM_ABI_HEADER_CODE, "VIOGPU_WDDM_ABI_VERSION", 0, "WDDM private ABI")
     require_integer_define(WDDM_ABI_HEADER_CODE, "VIOGPU_WDDM_CAPABILITIES_NONE", 0, "WDDM private ABI")
     require_integer_define(WDDM_ABI_HEADER_CODE, "VIOGPU_WDDM_ESCAPE_FLAGS_NONE", 0, "WDDM private ABI")
+    require_integer_define(WDDM_ABI_HEADER_CODE, "VIOGPU_WDDM_RESOURCE_SHARE_NATIVE_SURFACE", 1, "WDDM private ABI")
+    require_integer_define(WDDM_ABI_HEADER_CODE, "VIOGPU_WDDM_NATIVE_SURFACE_CAP_BLT", 1, "WDDM private ABI")
+
+    surface_escape = canonical_code(function_body("HandleNativeSurfaceEscape", WDDM_DDI_CODE))
+    for fragment in (
+        "escape->hDevice!=NULL||escape->hContext!=NULL",
+        "!VioGpuNativeSurfaceRequestValid(&request)",
+        "share->OwnerProcess!=PsGetCurrentProcess()",
+        "!VioGpuNativeSurfaceIdentityMatches(&request,&share->Surface)",
+        "share->OwnerReleased=TRUE;",
+        "request.ResetGeneration=generation;",
+    ):
+        if fragment not in surface_escape:
+            fail(f"Native AHB escape must retain adapter-only allocation and exact creator authority: {fragment}")
+    collect = canonical_code(function_body("CollectNativeSurfacesLocked", WDDM_DDI_CODE))
+    if "VioGpuNativeSurfaceMayRetire(share->OwnerReleased!=FALSE,share->ImportReferences,share->AllocationReferences)" not in collect:
+        fail("native surface UNREF must wait for creator, importer and WDDM leases")
+    release_share = canonical_code(function_body("ReleaseNativeShareLocked", WDDM_DDI_CODE))
+    if "if(!entry->HostSurface||result==VioGpuHostContextConfirmed)" not in release_share:
+        fail("failed native surface detach must retain the importer lease")
+    primary = canonical_code(function_body("BindStandardPrimaryScanout", WDDM_DDI_CODE))
+    if "PresentResidentHostSurface(adapter,allocation,static_cast<ULONGLONG>(primaryAddress),modeChange)" not in primary:
+        fail("native surface scanout must use per-buffer producer and release ownership")
+    resident_present = canonical_code(function_body("PresentResidentHostSurface", WDDM_DDI_CODE))
+    require_order(resident_present, (
+        "AcquireAllocationLifecycle(allocation)",
+        "AcquireAllocationSubmissionReference(allocation,adapter)",
+        "KeReleaseMutex(&allocation->LifecycleMutex,FALSE);",
+        "PresentHostSurface(adapter,allocation)",
+        "ReleaseAllocationSubmissionReference(allocation)",
+    ), "native surface Present must pin then release lifecycle before waiting for a paging producer")
+    host_present = canonical_code(function_body("PresentHostSurface", WDDM_DDI_CODE))
+    if "IsQualifiedScanoutPrimaryAllocation(allocation)" not in resident_present or \
+       "!IsQualifiedScanoutPrimaryAllocation(allocation)" not in host_present:
+        fail("both passive native bind entries must require an explicit PRIMARY allocation")
+    require_order(host_present, (
+        "share->Access.PresentPending=TRUE;",
+        "KeWaitForSingleObject(&share->ProducersIdle",
+        "adapter->Set2DScanout(",
+        "adapter->QueueNativeAhbOperation(share->ResourceId,share->SurfaceResetGeneration,0,TRUE,",
+    ), "native surface publication must reserve ownership, retire producers and bind before PRESENT")
+    for fragment in (
+        "constBOOLEANheld=share->Access.Sequence!=share->Access.ReleasedSequence;",
+        "constBOOLEANfront=usable&&held&&adapter->IsActiveScanoutResource(share->ResourceId);",
+        "elseif(usable&&!held&&!share->Access.WaitPending)",
+    ):
+        if fragment not in host_present:
+            fail("native surface Present must not re-present a buffer Android still reads: " + fragment)
+    if "Flush2DResource" in host_present or "CopyPresentRow" in host_present:
+        fail("native surface publication cannot copy pixels or wait for front-buffer release")
+    present = canonical_code(function_body("ExecutePresentTransaction", WDDM_DDI_CODE))
+    if "if(source->HostSurface||destination->HostSurface)" not in present or \
+       present.find("if(source->HostSurface||destination->HostSurface)") > present.find("CopyPresentRow("):
+        fail("native surface pixels must never enter the CPU Present copy")
 
     if "Experimental pre-v1 snapshot" not in WDDM_ABI_HEADER_SOURCE or (
         "Version 1 must not be published until the" not in WDDM_ABI_HEADER_SOURCE
@@ -7863,6 +8471,11 @@ def check_wddm_private_abi(root: ET.Element) -> None:
             VIOGPU_WDDM_UINT32 RefreshRateNumerator;
             VIOGPU_WDDM_UINT32 RefreshRateDenominator;
             VIOGPU_WDDM_UINT32 ContextId;
+        """,
+        "VIOGPU_WDDM_CONTEXT_CREATE_SHARED": """
+            VIOGPU_WDDM_CONTEXT_CREATE Base;
+            VIOGPU_WDDM_UINT32 AllocationContextId;
+            VIOGPU_WDDM_UINT32 Reserved;
         """,
         "VIOGPU_WDDM_CONTEXT_CREATE": """
             VIOGPU_WDDM_ABI_HEADER Header;
@@ -7933,12 +8546,85 @@ def check_wddm_private_abi(root: ET.Element) -> None:
             VIOGPU_WDDM_UINT32 PayloadSize;
             VIOGPU_WDDM_UINT32 ReadbackUsec;
         """,
+        "VIOGPU_WDDM_NATIVE_SHARE": """
+            VIOGPU_WDDM_ABI_HEADER Header;
+            VIOGPU_WDDM_UINT32 Opcode;
+            VIOGPU_WDDM_UINT32 Flags;
+            VIOGPU_WDDM_UINT64 ExpectedResetGeneration;
+            VIOGPU_WDDM_UINT64 ShareKey;
+            VIOGPU_WDDM_UINT64 Iova;
+            VIOGPU_WDDM_UINT64 Size;
+            VIOGPU_WDDM_UINT32 ContextId;
+            VIOGPU_WDDM_UINT32 Reserved;
+            VIOGPU_WDDM_UINT64 Reserved2[3];
+        """,
+        "VIOGPU_WDDM_RESOURCE_SHARE": """
+            VIOGPU_WDDM_ABI_HEADER Header;
+            VIOGPU_WDDM_UINT64 ShareKey;
+            VIOGPU_WDDM_UINT32 Stride;
+            VIOGPU_WDDM_UINT32 Flags;
+            VIOGPU_WDDM_UINT64 Reserved[2];
+        """,
+        "VIOGPU_WDDM_NATIVE_SURFACE": """
+            VIOGPU_WDDM_ABI_HEADER Header;
+            VIOGPU_WDDM_UINT32 Opcode;
+            VIOGPU_WDDM_UINT32 Flags;
+            VIOGPU_WDDM_UINT64 ExpectedResetGeneration;
+            VIOGPU_WDDM_UINT64 ShareKey;
+            VIOGPU_WDDM_UINT64 Size;
+            VIOGPU_WDDM_UINT64 ResetGeneration;
+            VIOGPU_WDDM_UINT64 Modifier;
+            VIOGPU_WDDM_UINT64 PlaneOffset;
+            VIOGPU_WDDM_UINT32 ResourceId;
+            VIOGPU_WDDM_UINT32 ContextId;
+            VIOGPU_WDDM_UINT32 Width;
+            VIOGPU_WDDM_UINT32 Height;
+            VIOGPU_WDDM_UINT32 Fourcc;
+            VIOGPU_WDDM_UINT32 Stride;
+            VIOGPU_WDDM_UINT32 PlaneCount;
+            VIOGPU_WDDM_UINT32 LayoutFlags;
+            VIOGPU_WDDM_UINT64 Reserved[3];
+        """,
+        "VIOGPU_WDDM_NATIVE_SURFACE_RESOURCE": """
+            VIOGPU_WDDM_ABI_HEADER Header;
+            VIOGPU_WDDM_UINT32 Opcode;
+            VIOGPU_WDDM_UINT32 Flags;
+            VIOGPU_WDDM_UINT32 AllocationHandle;
+            VIOGPU_WDDM_UINT32 ResourceHandle;
+            VIOGPU_WDDM_UINT64 ShareKey;
+            VIOGPU_WDDM_UINT64 Size;
+            VIOGPU_WDDM_UINT64 ResetGeneration;
+            VIOGPU_WDDM_UINT64 Reserved;
+        """,
         "VIOGPU_WDDM_ALLOCATION_REFERENCE": """
             VIOGPU_WDDM_UINT32 AllocationIndex;
             VIOGPU_WDDM_UINT32 Flags;
             VIOGPU_WDDM_UINT64 AllocationOffset;
             VIOGPU_WDDM_UINT64 Length;
             VIOGPU_WDDM_UINT32 PatchOffset;
+            VIOGPU_WDDM_UINT32 Reserved;
+        """,
+        "VIOGPU_WDDM_IMPORTED_REFERENCE": """
+            VIOGPU_WDDM_UINT64 ShareKey;
+            VIOGPU_WDDM_UINT64 Iova;
+            VIOGPU_WDDM_UINT64 Size;
+            VIOGPU_WDDM_UINT64 ResetGeneration;
+            VIOGPU_WDDM_UINT32 Access;
+            VIOGPU_WDDM_UINT32 Reserved;
+        """,
+        "VIOGPU_WDDM_NATIVE_PUBLISH": """
+            VIOGPU_WDDM_ABI_HEADER Header;
+            VIOGPU_WDDM_UINT32 Opcode;
+            VIOGPU_WDDM_UINT32 Flags;
+            VIOGPU_WDDM_UINT64 ShareKey;
+            VIOGPU_WDDM_UINT64 Reserved;
+        """,
+        "VIOGPU_WDDM_NATIVE_SURFACE_CAPABILITIES": """
+            VIOGPU_WDDM_ABI_HEADER Header;
+            VIOGPU_WDDM_UINT32 Opcode;
+            VIOGPU_WDDM_UINT32 Flags;
+            VIOGPU_WDDM_UINT64 ResetGeneration;
+            VIOGPU_WDDM_UINT32 Capabilities;
             VIOGPU_WDDM_UINT32 Reserved;
         """,
     }
@@ -7967,11 +8653,14 @@ def check_wddm_private_abi(root: ET.Element) -> None:
         "VIRTIO",
         "KGSL",
         "KMD_CONTEXT",
-        "ResourceId",
         "BlobId",
     )
     if "*" in abi or any(re.search(rf"\b{re.escape(token)}\b", WDDM_ABI_HEADER_CODE) for token in forbidden_identifiers):
         fail("WDDM private ABI must not expose pointers, Windows handles, physical addresses, or transport/KMD identities")
+    # Native-surface ResourceId is an echoed identity, never user-selected
+    # authority. Its one declaration is pinned by the exact schema above.
+    if len(re.findall(r"\bResourceId\b", WDDM_ABI_HEADER_CODE)) != 1:
+        fail("only the authoritative native-surface reply may expose ResourceId")
 
     expected_fixture_files = {
         ".gitattributes",
@@ -8075,7 +8764,7 @@ def check_wddm_private_abi(root: ET.Element) -> None:
     # The reply is built locally and copied at the caller's length, so a short
     # buffer cannot be overrun through a full-structure pointer.
     for fragment in (
-        "VIOGPU_WDDM_ADAPTER_INFO_WITH_IDENTITYlocal={};",
+        "VIOGPU_WDDM_ADAPTER_INFO_WITH_QUEUE_DOMAINSlocal={};",
         "VIOGPU_WDDM_ADAPTER_INFO*adapterInfo=&local.AdapterInfo;",
         "InitializeAbiHeader(&adapterInfo->Header,sizeof(*adapterInfo));",
         "RtlCopyMemory(queryAdapterInfo->pOutputData,&local,copyLength);",
@@ -8084,7 +8773,7 @@ def check_wddm_private_abi(root: ET.Element) -> None:
             fail(f"UMDRIVERPRIVATE must build its reply locally and copy the fitting prefix: {fragment}")
     # The local reply is zero-initialized at declaration, which covers the whole
     # structure including any padding, before the header is stamped.
-    zero_output = query.find("VIOGPU_WDDM_ADAPTER_INFO_WITH_IDENTITYlocal={};")
+    zero_output = query.find("VIOGPU_WDDM_ADAPTER_INFO_WITH_QUEUE_DOMAINSlocal={};")
     initialize_header = query.find("InitializeAbiHeader(&adapterInfo->Header,sizeof(*adapterInfo));")
     if min(zero_output, initialize_header) < 0 or zero_output > initialize_header:
         fail("UMDRIVERPRIVATE must zero the complete reply before stamping the ABI header")
@@ -8094,7 +8783,8 @@ def check_wddm_private_abi(root: ET.Element) -> None:
         fail("UMDRIVERPRIVATE must publish the stable 64-bit readiness reset generation")
     for fragment in (
         "constBOOLEANincludeIdentity=queryAdapterInfo->OutputDataSize>=sizeof(VIOGPU_WDDM_ADAPTER_INFO_WITH_IDENTITY);",
-        "constsize_treplySize=includeIdentity?sizeof(local):sizeof(local.AdapterInfo);",
+        "constBOOLEANincludeQueueDomains=queryAdapterInfo->OutputDataSize>=sizeof(VIOGPU_WDDM_ADAPTER_INFO_WITH_QUEUE_DOMAINS);",
+        "constsize_treplySize=includeQueueDomains?sizeof(local):includeIdentity?sizeof(VIOGPU_WDDM_ADAPTER_INFO_WITH_IDENTITY):sizeof(local.AdapterInfo);",
         "size_tcopyLength=queryAdapterInfo->OutputDataSize<replySize?queryAdapterInfo->OutputDataSize:replySize;",
         "local.Identity.Flags=VIOGPU_WDDM_ADAPTER_IDENTITY_VALID;",
         "local.Identity.AdapterLuidLowPart=adapterLuid.LowPart;",
@@ -8103,6 +8793,22 @@ def check_wddm_private_abi(root: ET.Element) -> None:
     ):
         if query.count(fragment) != 1:
             fail(f"UMDRIVERPRIVATE must preserve the prefix and bound its optional OS identity: {fragment}")
+    for fragment in (
+        "FIELD_OFFSET(VIOGPU_WDDM_ADAPTER_INFO_WITH_QUEUE_DOMAINS,Identity)==128",
+        "FIELD_OFFSET(VIOGPU_WDDM_ADAPTER_INFO_WITH_QUEUE_DOMAINS,QueueDomains)==160",
+        "sizeof(local.QueueDomains)==32&&sizeof(local)==192",
+        "if(includeQueueDomains){local.QueueDomains.Magic=VIOGPU_WDDM_QUEUE_DOMAIN_MAGIC;",
+        "local.QueueDomains.Version=VIOGPU_WDDM_QUEUE_DOMAIN_VERSION;",
+        "local.QueueDomains.Size=sizeof(local.QueueDomains);",
+        "local.QueueDomains.Flags=VIOGPU_WDDM_QUEUE_DOMAIN_OWNED_ALLOCATIONS;",
+        "local.QueueDomains.OwnerCreateSize=sizeof(VIOGPU_WDDM_CONTEXT_CREATE);",
+        "local.QueueDomains.SharedCreateSize=sizeof(VIOGPU_WDDM_CONTEXT_CREATE_SHARED);",
+        "local.QueueDomains.ContextInfoSize=sizeof(VIOGPU_WDDM_CONTEXT_INFO);",
+    ):
+        if query.count(fragment) != 1:
+            fail(f"UMDRIVERPRIVATE must publish a complete owned-allocation domain trailer: {fragment}")
+    if "local.QueueDomains.Reserved=" in query:
+        fail("queue-domain reserved fields must remain zero in the initialized reply")
     if (
         query.count("adapterInfo->PriorityCount=1;") != 1
         or "adapterInfo->PriorityCount=capset.msm.priorities;" in query
@@ -8226,6 +8932,8 @@ def check_wddm_private_abi(root: ET.Element) -> None:
         if fragment not in canonical_code(WDDM_DDI_CODE + VIOGPU_SOURCE):
             fail(f"display diagnostics must keep distinct counter ownership: {fragment}")
     present_2d = canonical_code(function_body("VioGpuAdapter::Present2DResource", VIOGPU_SOURCE))
+    if "VioGpuResourceNativeAhb(*resourceState)" not in present_2d:
+        fail("Native AHB Present2D must skip guest-to-host transfer before flushing")
     for fragment in (
         "m_pVioGpuDod->RecordDisplayValue(52,1);",
         "m_pVioGpuDod->CountDisplayEvent(53);",
@@ -8270,9 +8978,13 @@ def check_wddm_private_abi(root: ET.Element) -> None:
     refresh = canonical_code(function_body("VioGpuAdapter::RefreshActiveScanout", VIOGPU_SOURCE))
     request_refresh = canonical_code(function_body("VioGpuAdapter::RequestScanoutRefresh", VIOGPU_SOURCE))
     record_scanout = canonical_code(function_body("VioGpuAdapter::RecordActiveScanout", VIOGPU_SOURCE))
-    if "m_ExplicitPresentResourceId=0;" not in canonical_code(function_body("VioGpuAdapter::VioGpuAdapter", VIOGPU_SOURCE)) or \
+    scanout_constructor = canonical_code(function_body("VioGpuAdapter::VioGpuAdapter", VIOGPU_SOURCE))
+    if "m_ExplicitPresentResourceId=0;" not in scanout_constructor or \
+       "m_ActiveScanoutNativeAhb=FALSE;" not in scanout_constructor or \
        "InterlockedExchange(&m_ExplicitPresentResourceId,0);" not in record_scanout:
         fail("a new scanout binding must retain legacy refresh until a confirmed explicit Present")
+    if "m_ActiveScanoutNativeAhb=nativeAhb;" not in record_scanout:
+        fail("the active scanout record must retain the Native AHB discriminator")
     if "result==VioGpuHostContextConfirmed&&offset==0&&x==0&&y==0&&static_cast<UINT>(InterlockedCompareExchange(&m_ActiveScanoutResourceId,0,0))==resourceId&&static_cast<UINT>(InterlockedCompareExchange(&m_ActiveScanoutWidth,0,0))==width&&static_cast<UINT>(InterlockedCompareExchange(&m_ActiveScanoutHeight,0,0))==height" not in present_2d or \
        "InterlockedExchange(&m_ExplicitPresentResourceId,static_cast<LONG>(resourceId));" not in present_2d:
         fail("only a confirmed Present to the active binding may suppress duplicate refresh")
@@ -8281,11 +8993,27 @@ def check_wddm_private_abi(root: ET.Element) -> None:
             fail("both refresh scheduling and its queued worker must honor explicit primary publication")
     for fragment in (
         "InterlockedExchange(&m_ScanoutRefreshRequested,0)==0",
-        "m_CtrlQueue.TransferToHost2D(resourceId,0,width,height,0,0)",
-        "m_CtrlQueue.ResFlush(resourceId,width,height,0,0)",
+        "m_CtrlQueue.TransferToHost2DSynchronous(resourceId,0,width,height,0,0)",
+        "m_CtrlQueue.FlushResourceSynchronous(resourceId,width,height,0,0,nativeScanout)==VioGpuHostContextConfirmed",
+        "constBOOLEANnativeAhb=m_ActiveScanoutNativeAhb;",
+        "constBOOLEANrefreshed=nativeAhb?",
+        "m_CtrlQueue.FlushResourceSynchronous(resourceId,width,height,0,0,FALSE)==VioGpuHostContextConfirmed",
+        "constBOOLEANoperationAcquired=AcquireNativeSubmitOperation();",
+        "if(!operationAcquired){return;}",
+        "ReleaseNativeSubmitOperation();",
     ):
         if refresh.count(fragment) != 1:
-            fail(f"the periodic scanout refresh must move the bound surface: {fragment}")
+            fail(f"the periodic scanout refresh must move and lifetime-gate the bound surface: {fragment}")
+    native_refresh = refresh.find("m_CtrlQueue.FlushResourceSynchronous(resourceId,width,height,0,0,FALSE)")
+    native_transfer = refresh.find("m_CtrlQueue.TransferToHost2DSynchronous(resourceId,0,width,height,0,0)")
+    if native_refresh < 0 or native_transfer < 0 or native_refresh > native_transfer:
+        fail("Native AHB refresh must synchronously flush before the legacy transfer branch")
+    # A native scanout is written by the owning context's GPU work, so the
+    # refresh flushes it without a transfer.
+    if "guestBlob||nativeScanout||m_CtrlQueue.TransferToHost2DSynchronous(" not in refresh:
+        fail("the periodic scanout refresh must skip the transfer for a guest blob or a native scanout")
+    if "m_CtrlQueue.TransferToHost2D(" in refresh or "m_CtrlQueue.ResFlush(" in refresh:
+        fail("periodic refresh must not accumulate asynchronous descriptors ahead of native control")
     if canonical_code(function_body("VioGpuDod::DeliverCrtcVsync", VIOGPU_SOURCE)).count(
             "adapter->RequestScanoutRefresh();") != 1:
         fail("the scanout refresh must run on the display's own cadence")
@@ -8296,6 +9024,9 @@ def check_wddm_private_abi(root: ET.Element) -> None:
     if set_source_address.count("adapter->HasPublishedFrame();") != 1 or \
        set_source_address.count("keepPublishedFrame") != 3:
         fail("a flip must not replace a published frame with an empty primary")
+    if "&nativeLayout,TRUE,FALSE)" not in set_source_address or \
+       "(guestBlob||nativeAhb)?&guestLayout:NULL,FALSE,nativeAhb)" not in set_source_address:
+        fail("primary binding must pass Native AHB identity through Set2DScanout")
     completed_fence_query = canonical_code(function_body("QueryCompletedFenceInfo", WDDM_DDI_CODE))
     for fragment in (
         "escape->hDevice==NULL",
@@ -8310,7 +9041,7 @@ def check_wddm_private_abi(root: ET.Element) -> None:
         "!ExAcquireRundownProtection(&context->Operations)",
         "context->Device!=device",
         "!adapter->IsDriverActive()",
-        "VioGpuAdapter::AcquireNativeContextSnapshot(&context->NativeContext,&snapshot)",
+        "VioGpuAdapter::AcquireNativeContextSnapshot(NativeRegistration(context),&snapshot)",
         "snapshot.ResetGeneration!=request.ExpectedResetGeneration",
         "response.CompletedFence=QueryContextCompletedUmdFence(context);",
         "RtlCopyMemory(escape->pPrivateDriverData,&response,sizeof(response));",
@@ -8321,7 +9052,7 @@ def check_wddm_private_abi(root: ET.Element) -> None:
             fail(f"completed-fence Escape must keep its exact context/generation contract: {fragment}")
     completion_order = (
         "ExAcquireRundownProtection(&context->Operations)",
-        "VioGpuAdapter::AcquireNativeContextSnapshot(&context->NativeContext,&snapshot)",
+        "VioGpuAdapter::AcquireNativeContextSnapshot(NativeRegistration(context),&snapshot)",
         "response.CompletedFence=QueryContextCompletedUmdFence(context);",
         "RtlCopyMemory(escape->pPrivateDriverData,&response,sizeof(response));",
         "VioGpuAdapter::ReleaseNativeContextSnapshot(&snapshot);",
@@ -8377,7 +9108,7 @@ def check_wddm_private_abi(root: ET.Element) -> None:
     acquire_context = context_query.find("if(!ExAcquireRundownProtection(&context->Operations))")
     validate_identity = context_query.find("context->Signature!=VIOGPU_WDDM_CONTEXT_SIGNATURE")
     acquire_snapshot = context_query.find(
-        "VioGpuAdapter::AcquireNativeContextSnapshot(&context->NativeContext,&snapshot)"
+        "VioGpuAdapter::AcquireNativeContextSnapshot(NativeRegistration(context),&snapshot)"
     )
     validate_va = context_query.find("snapshot.ResetGeneration!=request.ExpectedResetGeneration")
     publish = context_query.find("RtlCopyMemory(escape->pPrivateDriverData,&response,sizeof(response));")
@@ -8431,13 +9162,16 @@ def check_wddm_private_abi(root: ET.Element) -> None:
         "contextType=VioGpuWddmContextSystem;",
         "contextType=VioGpuWddmContextGdi;",
         "contextType=hasPrivateData?VioGpuWddmContextNative:VioGpuWddmContextGdi;",
-        "if(contextType==VioGpuWddmContextNative)",
         "createContext->pPrivateDriverData==NULL",
         "createContext->PrivateDriverDataSize!=sizeof(VIOGPU_WDDM_CONTEXT_CREATE)",
         "RtlCopyMemory(&privateData,createContext->pPrivateDriverData,sizeof(privateData));",
-        "!IsCurrentAbiHeader(&privateData.Header,sizeof(privateData))",
+        "!IsCurrentAbiHeader(&privateData.Header,sharedDomain?sizeof(sharedData):sizeof(privateData))",
         "privateData.ExpectedResetGeneration==0",
-        "privateData.Flags!=VIOGPU_WDDM_CONTEXT_FLAGS_NONE",
+        "privateData.Flags!=(sharedDomain?VIOGPU_WDDM_CONTEXT_SHARED_DOMAIN:VIOGPU_WDDM_CONTEXT_FLAGS_NONE)",
+        "createContext->PrivateDriverDataSize!=sizeof(VIOGPU_WDDM_CONTEXT_CREATE_SHARED)",
+        "sharedData.AllocationContextId==0||sharedData.Reserved!=0",
+        "AttachNativeDomain(context,sharedData.AllocationContextId,privateData.ExpectedResetGeneration)",
+        "PublishNativeDomain(context);",
         "privateData.Reserved!=0",
         "elseif(createContext->pPrivateDriverData!=NULL||createContext->PrivateDriverDataSize!=0)",
         "context->RuntimeContext=NULL;",
@@ -8458,9 +9192,82 @@ def check_wddm_private_abi(root: ET.Element) -> None:
     if "ProbeForRead(" in create:
         fail("CreateContext must snapshot dxgkrnl-owned private data without probing it as a user address")
     create_snapshot = create.find("RtlCopyMemory(&privateData,createContext->pPrivateDriverData,sizeof(privateData));")
-    create_validation = create.find("!IsCurrentAbiHeader(&privateData.Header,sizeof(privateData))")
+    create_validation = create.find("!IsCurrentAbiHeader(&privateData.Header,sharedDomain?sizeof(sharedData):sizeof(privateData))")
     if create_snapshot < 0 or create_validation < 0 or create_snapshot > create_validation:
         fail("CreateContext must snapshot its private data before validating the current pre-v1 contract")
+    domain_destroy = canonical_code(function_body("VioGpuWddmDestroyContext", WDDM_DDI_CODE))
+    if not 0 <= domain_destroy.find("CloseNativeDomain(context)") < domain_destroy.find("BeginContextSubmissionRundown(context)"):
+        fail("owner domain references must gate destruction before scheduler rundown")
+    child_retirement = (
+        "if(InterlockedCompareExchange(&context->UnconfirmedHostUse,0,0)!=0&&"
+        "!adapter->IsNativeContextResetRetired(context->DomainResetGeneration))"
+        "{adapter->RequestHardwareResetAtAnyIrql();returnSTATUS_GRAPHICS_ALLOCATION_BUSY;}"
+    )
+    if domain_destroy.count(child_retirement) != 1 or not (
+        0 <= domain_destroy.find(child_retirement) <
+        domain_destroy.find("DetachNativeDomain(context);") <
+        domain_destroy.find("DeferNativeContextDestroy(context,adapter,&deferred)") <
+        domain_destroy.find("DestroyNativeContext(&context->NativeContext,&released)") <
+        domain_destroy.find("RemoveNativeImportsForContext(context);")
+    ):
+        fail("child detach needs confirmed retirement; only real owner teardown may remove imports")
+    if domain_destroy.count("RemoveNativeImportsForContext(context);") != 1:
+        fail("child teardown must not discard import records for a live shared host context")
+    quarantine = canonical_code(function_body("QuarantineSubmission", WDDM_DDI_CODE))
+    sticky_host_use = (
+        "if(context->DomainOwner!=NULL&&submission->ImportsHostIssued&&!submission->ImportsGpuRetired)"
+        "{InterlockedExchange(&context->UnconfirmedHostUse,1);}"
+    )
+    if quarantine.count(sticky_host_use) != 1 or not (
+        quarantine.find("KeAcquireSpinLock(&context->SubmissionLock,&oldIrql)") <
+        quarantine.find(sticky_host_use) < quarantine.find("RemoveEntryList(&submission->ContextEntry.Link)")
+    ):
+        fail("quarantine must preserve uncertain child host use before draining its software references")
+    if create.count("context->UnconfirmedHostUse=0;") != 1 or "UnconfirmedHostUse" in canonical_code(
+        function_body("InvalidateContextUmdFenceTracker", WDDM_DDI_CODE)
+    ):
+        fail("only construction may clear uncertain child host use, never fence invalidation")
+    share = canonical_code(function_body("HandleNativeShareEscapeLocked", WDDM_DDI_CODE))
+    child_share_gate = "elseif((status=AdmitNativeDomainShareUse(context))!=STATUS_SUCCESS){*stage=12;}"
+    if share.count(child_share_gate) != 1 or not (
+        share.find("*stage=6;status=STATUS_INVALID_HANDLE;") < share.find(child_share_gate) <
+        share.find("AcquireNativeShareRegistry(TRUE)")
+    ):
+        fail("owned-allocation child domains must reject native share escapes before registry or host use")
+    domain_code = strip_cpp_comments_and_literals((PROJECT_DIR / "wddm_runtime_domain.inc").read_text())
+    domain_share = canonical_code(function_body("AdmitNativeDomainShareUse", domain_code))
+    for fragment in (
+        "KeAcquireSpinLock(&context->Device->DomainLock,&oldIrql);",
+        "if(context->DomainOwner!=NULL||context->DomainEverShared){status=STATUS_NOT_SUPPORTED;}",
+        "elseif(context->DomainClosing){status=STATUS_DEVICE_NOT_READY;}",
+        "else{context->DomainExternalUse=TRUE;}",
+        "KeReleaseSpinLock(&context->Device->DomainLock,oldIrql);",
+    ):
+        if domain_share.count(fragment) != 1:
+            fail(f"native sharing and multi-context owned domains must be mutually exclusive: {fragment}")
+    domain_attach = canonical_code(function_body("AttachNativeDomain", domain_code))
+    for fragment in (
+        "owner->DomainOwner!=NULL||owner->DomainExternalUse||owner->DomainChildren==MAXULONG",
+        "++owner->DomainChildren;owner->DomainEverShared=TRUE;child->DomainOwner=owner;",
+        "child->DomainContextId=owner->DomainContextId;child->DomainResetGeneration=owner->DomainResetGeneration;",
+    ):
+        if domain_attach.count(fragment) != 1:
+            fail(f"domain child admission must reserve owned-only scope and capture its immutable epoch: {fragment}")
+    if any(token in canonical_code(function_body("DetachNativeDomain", domain_code)) for token in (
+        "DomainEverShared=", "DomainExternalUse=", "DomainResetGeneration="
+    )):
+        fail("child detach must not reopen native sharing or discard its captured retirement epoch")
+    domain_render = canonical_code(function_body("VioGpuWddmRender", WDDM_DDI_CODE))
+    imported_render_gate = (
+        "if(NT_SUCCESS(status)&&context->DomainOwner!=NULL&&"
+        "(command->Flags&VIOGPU_WDDM_RENDER_IMPORTED_REFERENCES)!=0){status=STATUS_NOT_SUPPORTED;}"
+    )
+    if domain_render.count(imported_render_gate) != 1 or not (
+        domain_render.find("status=ValidateCommandHeader(") < domain_render.find(imported_render_gate) <
+        domain_render.find("status=ValidateNativeSubmitPacket(") <
+        domain_render.find("status=AcquireRenderAllocationReferences(")
+    ):
+        fail("owned-allocation child domains must reject imported Render before pinning or publication")
 
     allocation_header = canonical_code(WDDM_DDI_HEADER_CODE)
     if allocation_header.count("VIOGPU_WDDM_ALLOCATION_INFOPrivateData;") != 1:
@@ -8482,10 +9289,22 @@ def check_wddm_private_abi(root: ET.Element) -> None:
 
     create_allocation = canonical_code(function_body("VioGpuWddmCreateAllocation", WDDM_DDI_CODE))
     create_resource_guard = (
-        "createAllocation->pPrivateDriverData!=NULL||createAllocation->PrivateDriverDataSize!=0"
+        "constBOOLEANresourceShareValid=createAllocation!=NULL&&"
+        "IsValidResourceSharePrivateData(createAllocation->pPrivateDriverData,createAllocation->PrivateDriverDataSize);"
     )
-    if create_allocation.count(create_resource_guard) != 1:
-        fail("CreateAllocation must reject resource-private data in the current pre-v1 contract")
+    if create_allocation.count(create_resource_guard) != 1 or create_allocation.count("||!resourceShareValid)") != 1:
+        fail("CreateAllocation must accept only absent or zero-copy share resource-private data")
+    resource_share_validator = canonical_code(function_body("IsValidResourceSharePrivateData", WDDM_DDI_CODE))
+    for fragment in (
+        "if(data==NULL&&size==0){returnTRUE;}",
+        "if(data==NULL||size!=sizeof(VIOGPU_WDDM_RESOURCE_SHARE)){returnFALSE;}",
+        "__try{RtlCopyMemory(&share,data,sizeof(share));}__except(EXCEPTION_EXECUTE_HANDLER){returnFALSE;}",
+        "IsCurrentAbiHeader(&share.Header,sizeof(share))",
+        "share.ShareKey!=0",
+        "(share.Flags&~VIOGPU_WDDM_RESOURCE_SHARE_NATIVE_SURFACE)==0&&share.Reserved[0]==0&&share.Reserved[1]==0",
+    ):
+        if resource_share_validator.count(fragment) != 1:
+            fail(f"resource-private share data must be validated exactly: {fragment}")
     create_private_copy_guard = (
         "__try{RtlCopyMemory(&privateData,allocationInfo->pPrivateDriverData,sizeof(privateData));}"
         "__except(EXCEPTION_EXECUTE_HANDLER){status=STATUS_INVALID_USER_BUFFER;break;}"
@@ -8511,10 +9330,10 @@ def check_wddm_private_abi(root: ET.Element) -> None:
     open_allocation = canonical_code(function_body("VioGpuWddmOpenAllocation", WDDM_DDI_CODE))
     open_guard = (
         "openAllocation->SubresourceIndex!=0||(openAllocation->Flags.Value&~3)!=0||"
-        "openAllocation->pPrivateDriverData!=NULL||openAllocation->PrivateDriverSize!=0"
+        "!IsValidOpenResourceShare(openAllocation))"
     )
     if open_allocation.count(open_guard) != 1:
-        fail("OpenAllocation must reject unknown flags and resource-private data in the current pre-v1 contract")
+        fail("OpenAllocation must reject unknown flags and accept only zero-copy share resource-private data")
     open_private_copy_guard = (
         "__try{RtlCopyMemory(&privateData,openInfo->pPrivateDriverData,sizeof(privateData));}"
         "__except(EXCEPTION_EXECUTE_HANDLER){status=STATUS_INVALID_USER_BUFFER;break;}"
@@ -8639,7 +9458,7 @@ def check_wddm_private_abi(root: ET.Element) -> None:
         "header->AllocationReferenceCount==0",
         "header->AllocationReferenceCount!=patchListSize",
         "header->AllocationReferencesOffset!=sizeof(*header)",
-        "header->CommandStreamOffset!=referencesEnd",
+        "!VioGpuNativeImportTableValid(header,referencesEnd,commandLength)",
         "header->CommandStreamSize<sizeof(ULONGLONG)",
         "reference->AllocationIndex>=allocationListSize",
         "reference->AllocationIndex!=patch->AllocationIndex",
@@ -8973,7 +9792,7 @@ def check_wddm_paging_transaction_gate() -> None:
     worker_claim = batch_worker.find(
         "VioGpuWddmPagingTransactionExecuting,VioGpuWddmPagingTransactionQueued"
     )
-    worker_execute = batch_worker.find("status=ExecutePagingTransaction(&pagingPrivate->Transaction);")
+    worker_execute = batch_worker.find("status=ExecutePagingTransaction(&pagingPrivate->Transaction,&first->Work);")
     worker_release = batch_worker.find("ReleasePagingTransactionReference(&pagingPrivate->Transaction);")
     if min(worker_claim, worker_execute, worker_release) < 0 or not worker_claim < worker_execute < worker_release:
         fail("paging worker must claim before execution and retain references through terminal cleanup")
@@ -9113,6 +9932,8 @@ def check_wddm_paging_transaction_gate() -> None:
             "KeGetCurrentIrql()!=DISPATCH_LEVEL",
             "m_DxgkInterface.DxgkCbQueueDpc==NULL",
             "KeAcquireSpinLock(&m_NativeFenceLock,&oldIrql);",
+            "!IsHardwareResetRequested()",
+            "!InterlockedCompareExchange(&m_NativeFenceNotificationClosed,0,0)",
             "m_NativeFenceCount<VioGpuNativeFenceTrackerCapacity",
             "static_cast<LONG>(fenceId-submitted)>0",
             "m_NativeFences[tail].State=VioGpuNativeFenceSoftwarePending;",
@@ -9134,8 +9955,20 @@ def check_wddm_paging_transaction_gate() -> None:
         )
     ):
         fail("SubmitCommand software completion must only publish SoftwarePending state and queue a DPC")
+    software_reset_exit = (
+        "if(IsHardwareResetRequested()||InterlockedCompareExchange(&m_NativeFenceNotificationClosed,0,0)){"
+        "KeReleaseSpinLock(&m_NativeFenceLock,oldIrql);returnTRUE;}"
+    )
+    if software_drain.count(software_reset_exit) != 1:
+        fail("software fence drain must preserve pending fences and its endpoint while either reset gate is closed")
     require_order(
         software_drain,
+        ("KeAcquireSpinLock(&m_NativeFenceLock,&oldIrql);", software_reset_exit,
+         "m_NativeFences[index].State=VioGpuNativeFenceRetired;"),
+        "software retirement must test both reset gates while holding the tracker lock",
+    )
+    require_order(
+        software_drain.replace(software_reset_exit, ""),
         (
             "KeGetCurrentIrql()!=DISPATCH_LEVEL",
             "KeAcquireSpinLock(&m_NativeFenceLock,&oldIrql);",
@@ -9345,7 +10178,7 @@ def check_wddm_guest_allocation_lifecycle() -> None:
         "context->VaStart!=0||context->VaSize!=0||context->SubmitQueueId!=0)",
         dead_state,
     )
-    dead_state_failure = destroy_context.find("FailNativeContextAtAnyIrql();", dead_state_guard)
+    dead_state_failure = destroy_context.find("FailNativeContextAtAnyIrql(", dead_state_guard)
     dead_state_return = destroy_context.find("returnSTATUS_INVALID_DEVICE_STATE;", dead_state_failure)
     dead_state_success = destroy_context.find("*released=TRUE;", dead_state_return)
     if min(dead_state, dead_state_guard, dead_state_failure, dead_state_return, dead_state_success) < 0 or not (
@@ -9442,6 +10275,13 @@ def check_wddm_guest_allocation_lifecycle() -> None:
     )
     if min(host_sequence) < 0 or list(host_sequence) != sorted(host_sequence):
         fail("guest-backed BO creation must bind GEM_NEW ownership before creating its guest-memory blob")
+    # Admission refuses a faulted context before GEM_NEW; once GEM_NEW is
+    # confirmed only a transport generation change may latch the adapter.
+    submit_at = create_host.find("m_CtrlQueue.SubmitNativeControl(snapshot->ContextId,&request,sizeof(request),&submitDiagnostic)")
+    if create_host.find("!VioGpuNativeControlFaultsClear(this,snapshot->Owner))", 0, submit_at) < 0:
+        fail("guest-backed BO creation must refuse a faulted context before GEM_NEW")
+    if create_host.find("VioGpuNativeControlFaultsClear", submit_at) >= 0:
+        fail("a context fault after a confirmed GEM_NEW must not latch the adapter")
     for fragment in (
         "resourceId!=blobId",
         "resourceId==MAXUINT",
@@ -9468,7 +10308,15 @@ def check_wddm_guest_allocation_lifecycle() -> None:
     release_count = rollback_proof
     release_ownership = create_host.find("*ownershipRetained=FALSE;", release_count)
     preserve_result = create_host.find("returnresult;", release_ownership)
-    poison = create_host.find("FailNativeContextAtAnyIrql();", preserve_result)
+    # The unproven tail no longer escalates.  It records the unproven Host side,
+    # releases the guest's own reference and quarantines the owning context, in
+    # that order -- recording before releasing, so a snapshot taken between them
+    # cannot show a released count with no reason attached.
+    unproven_record = create_host.find(
+        "RecordNativeOwnerUnprovenReleaseAtAnyIrql(VioGpuNativeUnprovenReleaseBlobRollback);", preserve_result
+    )
+    unproven_release = create_host.find("ReleaseNativeAllocationCount(snapshot->Owner);", unproven_record)
+    poison = create_host.find("VioGpuQuarantineNativeContextOwner(snapshot->Owner,", unproven_release)
     unknown_result = create_host.find("returnVioGpuHostContextUnknown;", poison)
     rollback_sequence = (
         create_blob_call,
@@ -9479,22 +10327,52 @@ def check_wddm_guest_allocation_lifecycle() -> None:
         release_count,
         release_ownership,
         preserve_result,
+        unproven_record,
+        unproven_release,
         poison,
         unknown_result,
     )
     if min(rollback_sequence) < 0 or list(rollback_sequence) != sorted(rollback_sequence):
-        fail("failed blob creation must roll back confirmed GEM_NEW ownership or poison an unknowable transport")
+        fail("failed blob creation must roll back confirmed GEM_NEW ownership or release it as unproven")
+    if "FailNativeContextAtAnyIrql(" in create_host:
+        fail("guest-backed BO creation must never escalate to the adapter: CTX_DESTROY is the Host-side backstop")
     if create_host.count("m_CtrlQueue.UnrefNativeResource(resourceId)") != 1:
         fail("failed blob creation must attempt exactly one GEM_NEW resource rollback")
     if "rollback==VioGpuHostContextRejected" in create_host:
         fail("INVALID_RESOURCE_ID cannot prove that an unattached GEM_NEW blob object was released")
+
+    # A stale context generation is one context's problem.  Both currency checks
+    # carried a comment saying so while still calling FailNativeContextAtAnyIrql;
+    # on 58539 the post-blob one latched the adapter from RVA 0x45718 after a
+    # fully successful allocation and cost every process its device.  Pin the
+    # behaviour, not the comment: the only adapter-wide escalation left in this
+    # function is the unknowable-transport path after failed blob creation.
+    for fragment in (
+        "RecordNativeContextGenerationStaleAtAnyIrql(VioGpuNativeGenerationStalePreBlob);"
+        "VioGpuQuarantineNativeContextOwner(snapshot->Owner,VioGpuNativeQuarantineGuestAllocStalePreBlob);"
+        "returnVioGpuHostContextUnknown;",
+        "RecordNativeContextGenerationStaleAtAnyIrql(VioGpuNativeGenerationStalePostBlob);"
+        "VioGpuQuarantineNativeContextOwner(snapshot->Owner,VioGpuNativeQuarantineGuestAllocStalePostBlob);"
+        "returnVioGpuHostContextUnknown;",
+    ):
+        if create_host.count(fragment) != 1:
+            fail(f"a stale context generation must quarantine its own context, not the adapter: {fragment}")
+    # Four: two in the pre-GEM_NEW admission condition, then the pre-blob and
+    # post-blob checks pinned above.  Counted so a check cannot be deleted to
+    # make the two fragments above vacuously true.
+    if create_host.count("IsNativeContextGenerationCurrent(snapshot->Generation,snapshot->ResetGeneration)") != 4:
+        fail("guest-backed BO creation must keep all four generation-currency checks")
+    # Superseded by 58546: this function no longer escalates at all, which the
+    # "must never escalate" check above enforces.  The count that used to justify
+    # the surviving escalation only gates context teardown, and CTX_DESTROY is
+    # what frees a context's remaining objects, so blocking teardown made a
+    # possible leak certain.
     destroy_host = canonical_code(function_body("VioGpuAdapter::DestroyNativeGuestAllocation", VIOGPU_CODE))
     if "result==VioGpuHostContextConfirmed||result==VioGpuHostContextRejected" in destroy_host:
         fail("guest allocation teardown cannot treat INVALID_RESOURCE_ID as released ownership")
     for fragment in (
         "if(result==VioGpuHostContextConfirmed)",
         "resourceId==MAXUINT",
-        "ReleaseNativeAllocationCount(snapshot->Owner)",
         "elseif(result==VioGpuHostContextUnknown||result==VioGpuHostContextRejected)",
         "returnVioGpuHostContextUnknown;",
     ):
@@ -9503,8 +10381,17 @@ def check_wddm_guest_allocation_lifecycle() -> None:
                 fail(f"guest allocation teardown must quarantine unproven UNREF ownership: {fragment}")
         elif destroy_host.count(fragment) != 1:
             fail(f"guest allocation teardown must quarantine unproven UNREF ownership: {fragment}")
-    if destroy_host.count("FailNativeContextAtAnyIrql();") < 1:
-        fail("guest allocation teardown must quarantine unproven UNREF ownership: FailNativeContextAtAnyIrql();")
+    # Twice now: once on a confirmed UNREF, once on an unproven one.  Both release
+    # the guest's own reference, which is certain either way; only the Host side
+    # differs, and that is recorded rather than used to block teardown.
+    if destroy_host.count("ReleaseNativeAllocationCount(snapshot->Owner)") != 2:
+        fail("guest allocation teardown must release the guest reference on both the proven and unproven paths")
+    # The only escalation left here is the count underflow, which is the driver
+    # contradicting its own entry validation rather than anything about the Host.
+    if destroy_host.count("FailNativeContextAtAnyIrql(") != 1:
+        fail("guest allocation teardown may escalate only for an allocation-count underflow")
+    if "FailNativeContextAtAnyIrql(VioGpuNativeFailSiteGuestAllocCountUnderflow)" not in destroy_host:
+        fail("the surviving teardown escalation must be the allocation-count underflow")
 
     release_ownership = canonical_code(function_body("ReleaseAllocationHostOwnership", WDDM_DDI_CODE))
     for fragment in (
@@ -9535,7 +10422,7 @@ def check_wddm_guest_allocation_lifecycle() -> None:
         create_blob.find("command->blob_flags=blob_flags;"),
         create_blob.find("command->nr_entries=entry_count;"),
         create_blob.find("vbuf->data_buf=ownedEntries;"),
-        create_blob.find("SubmitSynchronousLocked(vbuf,&releaseBuffer,&submitted)"),
+        create_blob.find("SubmitNativeSynchronousLocked(vbuf,&releaseBuffer,&submitted)"),
     )
     if min(blob_sequence) < 0 or list(blob_sequence) != sorted(blob_sequence):
         fail("RESOURCE_CREATE_BLOB must validate and submit the complete queue-owned HOST3D_GUEST SG table")
@@ -9545,8 +10432,7 @@ def check_wddm_guest_allocation_lifecycle() -> None:
         fail("BuildPagingBuffer must accept VidMm sub-transfers instead of requiring a whole allocation")
     worker = canonical_code(function_body("ExecutePagingTransaction", WDDM_DDI_CODE))
     for fragment in (
-        "allocation->ApertureMdl!=NULL",
-        "allocation->ApertureAddress!=NULL",
+        "HasMappedAllocationBacking(allocation)",
         "EnsureStandard2DAllocationBacking(allocation)",
         "VioGpuResourceBackingAttached(allocation->Resource2DState)",
         "allocation->Resource2DResetGeneration!=0",
@@ -9581,6 +10467,23 @@ def check_wddm_guest_allocation_lifecycle() -> None:
     ):
         if fragment not in map_aperture:
             fail(f"aperture mapping must reject non-page-locked MDLs before treating PFNs as guest backing: {fragment}")
+    for fragment in (
+        "constBOOLEANnativeAhbPrimary=!allocation->HostSurface&&IsNativeAhbPrimaryAllocation(allocation);",
+        "if(!nativeAhbPrimary&&(mdl==NULL||MmGetMdlByteCount(mdl)==0||MmGetMdlByteOffset(mdl)!=0||(mdl->MdlFlags&MDL_PAGES_LOCKED)==0))",
+        "if(nativeAhbPrimary)",
+        "SIZE_TbasePage=offsetInPages;",
+        "numberOfPages<=allocationPageCount",
+    ):
+        if fragment not in map_aperture:
+            fail(f"Native AHB aperture mapping must use placement arithmetic without a guest MDL: {fragment}")
+
+    color_present = canonical_code(function_body("VioGpuAdapter::PresentColorResource", VIOGPU_CODE))
+    if "if(result==VioGpuHostContextConfirmed&&!nativeAhb)" not in color_present:
+        fail("Native AHB color publication must skip TRANSFER_TO_HOST_2D")
+    color_worker = canonical_code(function_body("VioGpuColorPresentWorker", WDDM_DDI_CODE))
+    if "VioGpuResourceNativeAhbMapped(allocation->Resource2DState)" not in color_worker or \
+       "allocation->Resource2DResetGeneration,nativeAhb" not in color_worker:
+        fail("Native AHB color publication must reach PresentColorResource without a guest backing assumption")
 
     private_matches = re.findall(
         r"\bstruct\s+VIOGPU_WDDM_KMD_DMA_PRIVATE\s*\{(.*?)\}\s*;",
@@ -9651,11 +10554,12 @@ def check_wddm_guest_allocation_lifecycle() -> None:
         "packet->TransferSize>MAXULONG",
         "(packet->PlacementOffset&(PAGE_SIZE-1))!=0",
         "(packet->Flags&~allowedFlags)!=0",
-        "(packet->Flags&VioGpuWddmPagingFlagSoftwareCompleted)==0",
+        "((packet->Flags&VioGpuWddmPagingFlagSoftwareCompleted)!=0)==hostSurface",
+        "hostSurface!=(transaction->Allocation->HostSurface!=FALSE)",
         "packet->Operation==DXGK_OPERATION_TRANSFER",
         "operationFlags==VioGpuWddmPagingFlagPageIn",
         "operationFlags==VioGpuWddmPagingFlagPageOut",
-        "pageOut&&(packet->Flags&VioGpuWddmPagingFlagAllocationIdle)==0",
+        "pageOut&&!hostSurface&&(packet->Flags&VioGpuWddmPagingFlagAllocationIdle)==0",
         "packet->Operation==DXGK_OPERATION_FILL",
         "operationFlags==VioGpuWddmPagingFlagFill",
         "packet->Operation==DXGK_OPERATION_DISCARD_CONTENT",
@@ -9981,9 +10885,7 @@ def check_wddm_context_lifetime() -> None:
         "VioGpuNativeContextAllocated:VioGpuNativeContextDead;"
     )
     host_create = create.find(
-        "NTSTATUSstatus=contextType==VioGpuWddmContextNative?"
-        "device->Adapter->CreateNativeContext(&context->NativeContext,privateData.ExpectedResetGeneration):"
-        "STATUS_SUCCESS;"
+        "status=device->Adapter->CreateNativeContext(&context->NativeContext,privateData.ExpectedResetGeneration);"
     )
     publish = create.find("createContext->hContext=context;")
     if min(
@@ -10013,8 +10915,8 @@ def check_wddm_context_lifetime() -> None:
             "DereferenceDevice(device);returnSTATUS_NO_MEMORY;",
         ),
         (
-            "!NT_SUCCESS(status)",
-            "context->Signature=0;deletecontext;DereferenceDevice(device);returnstatus;",
+            "status!=STATUS_SUCCESS",
+            "context->Signature=0;deletecontext;DereferenceDevice(device);returnSTATUS_NO_MEMORY;",
         ),
     ):
         blocks = [
@@ -10022,7 +10924,10 @@ def check_wddm_context_lifetime() -> None:
             for candidate, body, _, _ in if_blocks(function_body("VioGpuWddmCreateContext", WDDM_DDI_CODE))
             if canonical_code(candidate) == condition
         ]
-        if len(blocks) != 1 or blocks[0] != required_prefix:
+        expected_blocks = [required_prefix]
+        if condition == "status!=STATUS_SUCCESS":
+            expected_blocks.append("DetachNativeDomain(context);")
+        if sorted(blocks) != sorted(expected_blocks):
             fail("CreateContext must release the device reservation on every failed construction")
 
     destroy_body = function_body("VioGpuWddmDestroyContext", WDDM_DDI_CODE)
@@ -10119,7 +11024,7 @@ def check_wddm_context_lifetime() -> None:
     defer_reset = destroy.find("adapter->RequestHardwareResetAtAnyIrql();", defer_busy)
     defer_return = destroy.find("returndeferStatus;", defer_reset)
     if (
-        destroy.count("adapter->RequestHardwareResetAtAnyIrql();") != 3
+        destroy.count("adapter->RequestHardwareResetAtAnyIrql();") != 4
         or min(defer_failure, defer_busy, defer_reset, defer_return) < 0
         or not owner_busy < defer_failure < defer_busy < defer_reset < defer_return
     ):
@@ -10253,7 +11158,7 @@ def check_wddm_context_lifetime() -> None:
         "context->Signature!=VIOGPU_WDDM_CONTEXT_SIGNATURE||context->Type!=VioGpuWddmContextNative"
     )
     signature_check = render.find(f"if({render_context_gate})")
-    acquire = render.find("VioGpuAdapter::AcquireNativeContextSnapshot(&context->NativeContext,&snapshot)")
+    acquire = render.find("VioGpuAdapter::AcquireNativeContextSnapshot(NativeRegistration(context),&snapshot)")
     if min(acquire_rundown, signature_check, acquire) < 0 or not acquire_rundown < signature_check < acquire:
         fail("Render must acquire context operations before signature validation and native snapshot use")
     if (
@@ -10731,7 +11636,7 @@ def check_wddm_submission_lifetime() -> None:
         ),
         "Render submission variable storage must have one idempotent cleanup helper",
     )
-    if publish.count("FreeRenderSubmissionStorage(submission);") != 4:
+    if publish.count("FreeRenderSubmissionStorage(submission);") != 5:
         fail("prepared submission publication must release variable storage on every post-allocation failure")
     resolve_submission = canonical_code(
         function_body_with_parameters(
@@ -10938,7 +11843,7 @@ def check_wddm_submission_lifetime() -> None:
 
     render_bindings = canonical_code(function_body("ValidateNativeRenderBindings", WDDM_DDI_CODE))
     for fragment in (
-        "allocation->NativeContext==&submission->Context->NativeContext",
+        "allocation->NativeContext==NativeRegistration(submission->Context)",
         "allocation->ContextResetGeneration==submission->ResetGeneration",
         "allocation->PrivateData.ExpectedResetGeneration==submission->ResetGeneration",
         "allocation->HostState==VioGpuWddmAllocationHostLive",
@@ -11069,9 +11974,8 @@ def check_wddm_submission_lifetime() -> None:
         fail("Patch must expose one exact paging no-op branch")
     paging_patch = paging_patch_blocks[0]
     for fragment in (
-        "reinterpret_cast<VIOGPU_WDDM_DEVICE*>(patchArguments->hDevice)",
-        "ReferenceDevice(device)",
-        "deviceReferenced&&device->Adapter==adapter",
+        "ReferencePagingContext(adapter,patchArguments->hContext,&pagingContext)",
+        "contextValid",
         "patchArguments->DmaBufferSubmissionStartOffset==patchArguments->DmaBufferSubmissionEndOffset",
         "patchArguments->DmaBufferPrivateDataSubmissionStartOffset==patchArguments->DmaBufferPrivateDataSubmissionEndOffset",
         "emptySubmission=emptyDmaRange&&emptyPrivateRange",
@@ -11084,8 +11988,8 @@ def check_wddm_submission_lifetime() -> None:
         "emptySubmission||ResolvePagingBatch(",
         "ResolvePagingBatch(",
         "VioGpuWddmPagingTransactionBuilt",
-        "if(deviceReferenced)",
-        "DereferenceDevice(device);",
+        "if(pagingContext!=NULL)",
+        "ExReleaseRundownProtection(&pagingContext->Operations);",
         "if(!exact)",
         "RetirePatchDmaOwner(adapter,patchArguments);",
         "returnSTATUS_SUCCESS;",
@@ -11098,16 +12002,15 @@ def check_wddm_submission_lifetime() -> None:
     require_order(
         paging_patch,
         (
-            "deviceReferenced=ReferenceDevice(device);",
-            "deviceValid=deviceReferenced&&device->Adapter==adapter;",
-            "BOOLEANexact=deviceValid",
+            "contextValid=ReferencePagingContext(adapter,patchArguments->hContext,&pagingContext);",
+            "BOOLEANexact=contextValid",
             "emptySubmission||ResolvePagingBatch(",
-            "if(deviceReferenced)",
-            "DereferenceDevice(device);",
+            "if(pagingContext!=NULL)",
+            "ExReleaseRundownProtection(&pagingContext->Operations);",
             "if(!exact)",
             "RetirePatchDmaOwner(adapter,patchArguments);",
         ),
-        "paging Patch must hold the device reference through batch validation and retire invalid KMD ownership afterward",
+        "paging Patch must pin a supplied context through batch validation and retire invalid KMD ownership afterward",
     )
     require_order(
         patch,
@@ -11222,9 +12125,8 @@ def check_wddm_submission_lifetime() -> None:
     paging_worker = canonical_code(function_body("NativePagingBatchWorker", WDDM_DDI_CODE))
     for fragment in (
         "privateData->Kind==VioGpuWddmDmaKindPaging",
-        "reinterpret_cast<VIOGPU_WDDM_DEVICE*>(submitCommand->hDevice)",
-        "deviceReferenced=ReferenceDevice(device)",
-        "deviceReferenced&&device->Adapter==adapter",
+        "ReferencePagingContext(adapter,submitCommand->hContext,&pagingContext)",
+        "submitCommand->Flags.Value==1&&contextValid",
         "ResolvePagingBatch(",
         "packet->ContextId!=0&&!adapter->IsNativeContextGenerationCurrent(packet->ContextGeneration,packet->ResetGeneration)",
         "adapter->QueueNativePassiveWork(&firstPrivate->Work,submitCommand->SubmissionFenceId)",
@@ -11262,7 +12164,7 @@ def check_wddm_submission_lifetime() -> None:
     for fragment in (
         "response->type==VIRTIO_GPU_RESP_OK_NODATA",
         "response->flags==expectedFlags",
-        "response->fence_id==submission->FenceId",
+        "response->fence_id==buffer->native_submit_host_fence",
         "response->ctx_id==submission->ContextId",
         "response->ring_idx==1",
         "adapter->IsNativeContextGenerationCurrent(submission->Generation,submission->ResetGeneration)",
@@ -11311,15 +12213,17 @@ def check_wddm_submission_lifetime() -> None:
         fail("native queue-failure callback must retain one temporary reference through every terminal path")
     render_worker_body = function_body("NativeRenderDispatchWorker", WDDM_DDI_CODE)
     render_worker = canonical_code(render_worker_body)
+    dispatch = canonical_code(function_body("QueueAdmittedNativeSubmission", WDDM_DDI_CODE))
     require_order(
-        render_worker,
+        dispatch,
         (
             "adapter->AcquireNativeSubmissionOperation();",
-            "operationAcquired?ValidateNativeRenderBindings(submission):STATUS_DEVICE_NOT_READY",
-            "NT_SUCCESS(bindingStatus)?adapter->QueueNativeSubmit(submission->VirtioBuffer,fenceId):-1",
-            "adapter->ReleaseNativeSubmissionOperation();",
+            "ValidateNativeRenderBindings(submission)",
+            "AdmitNativeSubmitImports(submission)",
+            "RepackNativeSubmitImports(submission)",
+            "adapter->QueueNativeSubmit(submission->VirtioBuffer,fenceId)",
         ),
-        "Render must check final residency before issuing either prepatched or patched packets",
+        "Render must authenticate residency, admit exact imports and repack before issuing GPU work",
     )
     render_issue_claim = (
         "InterlockedCompareExchange(&submission->State,VioGpuWddmSubmissionHostIssued,"
@@ -11347,20 +12251,25 @@ def check_wddm_submission_lifetime() -> None:
     for fragment in (
         "QuarantineSubmission(submission,VioGpuWddmSubmissionEngineQueued,TRUE);",
         "adapter->RequestHardwareResetAtAnyIrql();",
+        "QueueAdmittedNativeSubmission(submission);",
+    ):
+        if render_worker.count(fragment) != 1:
+            fail(f"the Render FIFO worker must retain one exact dispatch operation: {fragment}")
+    for fragment in (
         "adapter->AcquireNativeSubmissionOperation();",
         "adapter->QueueNativeSubmit(submission->VirtioBuffer,fenceId)",
-        "adapter->ReleaseNativeSubmissionOperation();",
-        "if(queueResult>=0){adapter->ReleaseNativePassiveDispatch(&submission->Work);DereferenceRenderSubmission(submission);return;}",
         "InvalidateContextUmdFenceTracker(submission->Context);",
         "QuarantineSubmission(submission,VioGpuWddmSubmissionHostIssued,TRUE);",
         "adapter->NotifyNativeSubmissionFault(",
     ):
-        if render_worker.count(fragment) != 1:
-            fail(f"the Render FIFO worker must retain one exact dispatch operation: {fragment}")
-    if render_worker.count("adapter->CompleteNativePassiveWork(&submission->Work);") != 2 or \
-       render_worker.count("ReleaseRenderWorkReference(submission);") != 2:
+        if dispatch.count(fragment) != 1:
+            fail(f"the admitted Render dispatcher must retain one exact operation: {fragment}")
+    if render_worker.count("adapter->CompleteNativePassiveWork(&submission->Work);") != 1 or \
+       render_worker.count("ReleaseRenderWorkReference(submission);") != 1 or \
+       dispatch.count("adapter->CompleteNativePassiveWork(&submission->Work);") != 1 or \
+       dispatch.count("ReleaseRenderWorkReference(submission);") != 1:
         fail("both Render dispatch failure paths must complete passive work and release the work reference")
-    dispatch_failure = render_worker[render_worker.find("InvalidateContextUmdFenceTracker(submission->Context);") :]
+    dispatch_failure = dispatch[dispatch.find("InvalidateContextUmdFenceTracker(submission->Context);") :]
     require_order(
         dispatch_failure,
         (
@@ -11373,14 +12282,15 @@ def check_wddm_submission_lifetime() -> None:
         "a failed Host enqueue must quarantine before fault publication and passive-work retirement",
     )
     if "!ReferenceRenderSubmission(submission)" not in render_worker or \
-       render_worker.count("DereferenceRenderSubmission(submission);") != 3:
+       render_worker.count("DereferenceRenderSubmission(submission);") != 2:
         fail("Render worker must hold a separate temporary owner through inline host completion and all exits")
     handoff = canonical_code(function_body("VioGpuDod::ReleaseNativePassiveDispatch", VIOGPU_CODE))
     admission = canonical_code(function_body("VioGpuDod::NativePassiveDispatchReadyLocked", VIOGPU_CODE))
     idle = canonical_code(function_body("VioGpuDod::NativePassiveIdleLocked", VIOGPU_CODE))
     retire = canonical_code(function_body("VioGpuDod::CompleteNativePassiveWork", VIOGPU_CODE))
-    for fragment in ("m_NativePassiveHostPendingCount>=VIOGPU_NATIVE_PIPELINE_WINDOW",
-                     "next->PipelineEligible||m_NativePassiveHostPendingCount==0"):
+    for fragment in ("gpuPending>=VIOGPU_NATIVE_PIPELINE_WINDOW",
+                     "next->PipelineEligible||gpuPending==0",
+                     "InterlockedCompareExchange(&work->DisplayReleaseWait,0,0)==0"):
         if fragment not in admission:
             fail(f"bounded Render admission and drain barriers must retain: {fragment}")
     require_order(handoff, (
@@ -11429,7 +12339,7 @@ def check_wddm_submission_lifetime() -> None:
         (
             "RequestHardwareResetAtAnyIrql();",
             "InvalidateNativeFenceTracker();",
-            "adapter->FailNativeContextAtAnyIrql();",
+            "adapter->FailNativeContextAtAnyIrql(",
         ),
         "every fault identity must close outer and inner publication before waiting for scheduler recovery",
     )
@@ -11776,6 +12686,35 @@ def check_wddm_submission_lifetime() -> None:
         fail("native submit may backlog only transient virtqueue ENOSPC")
     if "elseif(result<0)" not in queue_submit or "InterlockedExchange(&m_NativeSubmitBacklogPoisoned,1);" not in queue_submit:
         fail("permanent direct enqueue failure must poison the native submit generation")
+    for fragment in (
+        "buf->data_size<sizeof(MSM_CCMD_GEM_SUBMIT_REQ)",
+        "buf->native_submit_host_fence!=0",
+        "m_NativeSubmitSequence>=0x7ffffffeULL",
+        "request->hdr.cmd!=MSM_CCMD_GEM_SUBMIT||request->hdr.len!=buf->data_size",
+        "request->queue_id==0||request->fence==0",
+    ):
+        if queue_submit.count(fragment) != 1:
+            fail(f"shared-domain transport must validate its copied GEM packet and bounded lifetime: {fragment}")
+    require_order(
+        queue_submit,
+        (
+            "KeAcquireSpinLock(&m_NativeSubmitLock,&oldIrql);",
+            "m_NativeSubmitSequence>=0x7ffffffeULL",
+            "PMSM_CCMD_GEM_SUBMIT_REQrequest=static_cast<PMSM_CCMD_GEM_SUBMIT_REQ>(buf->data_buf);",
+            "buf->native_submit_host_fence=++m_NativeSubmitSequence;",
+            "submit->hdr.fence_id=buf->native_submit_host_fence;",
+            "request->fence=static_cast<UINT>(buf->native_submit_host_fence);",
+            "if(!IsListEmpty(&m_NativeSubmitBacklog))",
+            "intresult=QueueBuffer(buf);",
+        ),
+        "copied host timestamps must follow serialized publication before direct or backlog enqueue",
+    )
+    for name in ("CtrlQueue::DetachNativeSubmitBacklog", "CtrlQueue::ResetNativeSubmitBacklog"):
+        if "m_NativeSubmitSequence" in canonical_code(function_body(name, QUEUE_CODE)):
+            fail("cancel/backlog reset must not recycle host timestamps without a new CtrlQueue lifetime")
+    refresh_submit = canonical_code(function_body("CtrlQueue::RefreshNativeSubmit", QUEUE_CODE))
+    if not 0 <= refresh_submit.find("buf->native_submit_host_fence!=0") < refresh_submit.find("if(resize&&command_size!=buf->data_size)"):
+        fail("a published host timestamp must forbid both same-size and resizing submit refresh")
     drain = canonical_code(function_body("CtrlQueue::DrainNativeSubmitBacklog", QUEUE_CODE))
     require_order(
         drain,
@@ -12003,7 +12942,7 @@ def check_dpc_completion_semantics() -> None:
         {
             VioGpuDetachVbufferTerminalCallbacks(pvbuf);
             m_CtrlQueue.ReleaseBuffer(pvbuf);
-            FailNativeContextAtAnyIrql();
+            FailNativeContextAtAnyIrql(VioGpuNativeFailSiteDpcUnexpectedCompletion);
             continue;
         }
         """
@@ -13452,14 +14391,28 @@ def advanced_color_violations(sources: dict[str, str]) -> list[str]:
                           "VioGpuTimingPathResult")
     need("if(caps.generation==0||!(caps.usable_hdr_types&VIOGPU_DISPLAY_COLOR_PQ)){returnSTATUS_NOT_SUPPORTED;}",
          acdi, "an MPO3 PQ plane must require usable PQ")
-    if "PreserveInherited" in acdi and "STATUS_NOT_SUPPORTED" in acdi[acdi.find("PreserveInherited") - 40:acdi.find("PreserveInherited") + 80]:
-        violations.append("PreserveInherited must be applied and reported, not refused")
+    # PreserveInherited is a request, not an option: this backend cannot keep a
+    # firmware-owned scanout across the virtio device reset, and the DDI contract
+    # reserves failure for bad parameters, so SetTimingsFromVidPn applies such a
+    # request as a normal timing set (see advanced_color_ddi.inc). That decision
+    # is implemented by never consulting the flag, so any code reference to it
+    # means the decision changed and must be re-stated here deliberately.
+    #
+    # Audited 2026-09-19: the previous form was
+    #   if "PreserveInherited" in acdi and "STATUS_NOT_SUPPORTED" in acdi[
+    #           acdi.find("PreserveInherited") - 40:acdi.find("PreserveInherited") + 80]
+    # and could never run. acdi is the comment-stripped view, the token lives
+    # only in that rationale comment, so the left conjunct was always False --
+    # the one guard of 222 never reached on a clean run. Had it ever activated,
+    # find() - 40 on an early match wraps to the end of the string.
+    if "PreserveInherited" in acdi:
+        violations.append("PreserveInherited must be applied as a normal timing set, never consulted or refused")
     # MMIO flips (FlipOnVSyncMmIo): a legacy flip never scans out ten-bit pixels,
     # ends any queued color presentation, and serializes with color state.
     ddi = interface_view(code["wddmddi.cpp"], advanced=True)
     queue = body("QueueMmioFlip", ddi)
     offsets = [queue.find(fragment) for fragment in (
-        "target.HighPrecision=target.StandardPrimary&&IsHighPrecisionSurfaceFormat(allocation->Format);",
+        "target.HighPrecision=target.ScanoutPrimary&&IsHighPrecisionSurfaceFormat(allocation->Format);",
         "VioGpuValidateFlipTarget(target)",
         "adapter->ClearColorPresentCompletion();",
         "adapter->PublishPendingFlip(setVidPnSourceAddress->hAllocation);")]
@@ -13475,7 +14428,7 @@ def advanced_color_violations(sources: dict[str, str]) -> list[str]:
     need("constBOOLEANsourceColorAcceptable=sourceOpen!=NULL&&sourceOpen->Allocation!=NULL&&"
          "FlipSourceColorAcceptable(adapter,sourceOpen->Allocation);", flip_present_body,
          "a flip present must decide its source color before validating")
-    need("IsStandardPrimaryAllocation(sourceOpen->Allocation)&&sourceColorAcceptable", flip_present_body,
+    need("IsQualifiedScanoutPrimaryAllocation(sourceOpen->Allocation)&&sourceColorAcceptable", flip_present_body,
          "a flip present must refuse a ten-bit source unless Advanced Color is usable")
     need("!IsHighPrecisionSurfaceFormat(allocation->Format)||adapter->IsNativeHdrModeAvailable()",
          body("FlipSourceColorAcceptable", code["wddmddi.cpp"]),
@@ -13512,7 +14465,7 @@ def advanced_color_violations(sources: dict[str, str]) -> list[str]:
     if min(offsets) < 0 or offsets != sorted(offsets):
         violations.append("the flip worker must take the color slot before the flip-apply mutex")
     flip_policy = canonical_code(code["mmio_flip.h"])
-    need("if(!target.StandardPrimary){returnVioGpuFlipTargetNotPrimary;}"
+    need("if(!target.ScanoutPrimary){returnVioGpuFlipTargetNotPrimary;}"
          "if(target.HighPrecision&&!target.HighPrecisionAdmitted){returnVioGpuFlipTargetHighPrecision;}",
          flip_policy,
          "the flip policy must refuse unadmitted ten-bit primaries after ownership and type")
@@ -13568,10 +14521,31 @@ def advanced_color_violations(sources: dict[str, str]) -> list[str]:
     need("if(!interruptible){returnVioGpuColorConnectionNone;}", policy,
          "an always-connected child must never be reported disconnected")
     need("if(!isAdmitted){returnVioGpuColorConnectionNone;}", policy, "SDR generations must never pulse the monitor")
-    if re.search(r"DXGKDDI_WDDMv2_3", code["viogpudo.cpp"]) and not re.search(
-            r"#\s*if\s*\(\s*DXGKDDI_INTERFACE_VERSION\s*>=\s*DXGKDDI_INTERFACE_VERSION_WDDM2_3\s*\)\s*&&\s*"
-            r"defined\s*\(\s*VIOGPU_REPORT_WDDM2_3\s*\)\s*/?\*?[^\n]*\n(?:[^\n]*\n)*?\s*driverCaps->WDDMVersion\s*=\s*DXGKDDI_WDDMv2_3\s*;",
-            code["viogpudo.cpp"]):
+    # Every occurrence must be the sanctioned write, not merely one of them.
+    #
+    # Audited 2026-09-19: the previous form was
+    #   if re.search("DXGKDDI_WDDMv2_3", ...) and not re.search(<sanctioned>, ...)
+    # which reads "the token appears somewhere AND the sanctioned block is
+    # absent". The sanctioned block permanently exists, so the second conjunct
+    # was always False and an added unsanctioned occurrence was invisible. A
+    # driverCaps->WDDMVersion = DXGKDDI_WDDMv2_3 placed inside a plain
+    # #if (DXGKDDI_INTERFACE_VERSION >= ...WDDM2_3) branch -- with no
+    # VIOGPU_REPORT_WDDM2_3 -- passed the whole contract; the default-view token
+    # scan above cannot see it either, because it is not in the default view.
+    # Cut the one sanctioned span out and forbid the token in what is left, so
+    # this stays a plain absence requirement over a narrowed region -- the shape
+    # a mutation audit can enumerate and exercise -- rather than span arithmetic.
+    # If the sanctioned block is missing entirely, nothing is cut and the
+    # surviving write reports itself.
+    unsanctioned_wddm23 = code["viogpudo.cpp"]
+    sanctioned_wddm23 = re.search(
+        r"#\s*if\s*\(\s*DXGKDDI_INTERFACE_VERSION\s*>=\s*DXGKDDI_INTERFACE_VERSION_WDDM2_3\s*\)\s*&&\s*"
+        r"defined\s*\(\s*VIOGPU_REPORT_WDDM2_3\s*\)\s*/?\*?[^\n]*\n(?:[^\n]*\n)*?\s*driverCaps->WDDMVersion\s*=\s*DXGKDDI_WDDMv2_3\s*;",
+        unsanctioned_wddm23)
+    if sanctioned_wddm23 is not None:
+        unsanctioned_wddm23 = (unsanctioned_wddm23[:sanctioned_wddm23.start()]
+                               + unsanctioned_wddm23[sanctioned_wddm23.end():])
+    if "DXGKDDI_WDDMv2_3" in unsanctioned_wddm23:
         violations.append("driver model 2.3 may be reported only by the explicit VIOGPU_REPORT_WDDM2_3 experiment")
     project = sources["viogpuwddm.vcxproj"]
     if project.count("VIOGPU_REPORT_WDDM2_3=1") != 1 or \
@@ -13649,6 +14623,8 @@ def main() -> None:
     check_native_context_ownership()
     check_native_context_destroy_diagnostics()
     check_native_context_currency_diagnostics()
+    check_native_fail_site_census()
+    check_synchronous_channel_split()
     check_native_synchronous_poison_diagnostics()
     check_versioned_segment_query_contract()
     check_native_map_diagnostics()

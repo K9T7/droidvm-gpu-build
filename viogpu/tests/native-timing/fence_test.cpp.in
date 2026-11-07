@@ -1,0 +1,41 @@
+#include <cassert>
+#include <cstdint>
+#include <vector>
+#define VIOGPU_WIRE_U8 uint8_t
+#define VIOGPU_WIRE_I8 int8_t
+#define VIOGPU_WIRE_U32 uint32_t
+#define VIOGPU_WIRE_I32 int32_t
+#define VIOGPU_WIRE_U64 uint64_t
+#include "viogpu_3d_wire.h"
+#define VIOGPU_NATIVE_TIMING_TEST
+#include "native_timing.h"
+using BOOLEAN=bool;using ULONG=unsigned;using ULONG_PTR=uintptr_t;using PVOID=void *;
+#define _In_opt_
+#define TRUE true
+#define FALSE false
+constexpr unsigned DXGK_INTERRUPT_DMA_COMPLETED=2;
+struct DXGKARGCB_NOTIFY_INTERRUPT_DATA { unsigned InterruptType;struct { unsigned SubmissionFenceId; } DmaCompleted; };
+struct DXGKRNL_INTERFACE { void *DeviceHandle;void (*DxgkCbNotifyInterrupt)(void *,DXGKARGCB_NOTIFY_INTERRUPT_DATA *); };
+using PDXGKRNL_INTERFACE=DXGKRNL_INTERFACE *;
+struct VioGpuDod {
+    bool admit=true;unsigned calls=0;
+    bool PrepareNativeSchedulerNotificationAtDirql(DXGKARGCB_NOTIFY_INTERRUPT_DATA *data,unsigned epoch)
+    { ++calls;assert(epoch==7);data->DmaCompleted.SubmissionFenceId=99;return admit; }
+};
+static std::vector<VioGpuNativeTimingId> records;static unsigned callbacks=0;
+static bool VioGpuNativeTimingEnabled() { return true; }
+static void VioGpuNativeTimingEmit(unsigned stage,const VioGpuNativeTimingId &id) { assert(stage==VioGpuTimingFence && callbacks>0);records.push_back(id); }
+// PRODUCTION
+int main()
+{
+    VioGpuDod owner;
+    DXGKRNL_INTERFACE interface={nullptr,[](void *,DXGKARGCB_NOTIFY_INTERRUPT_DATA *data){assert(data->DmaCompleted.SubmissionFenceId==99);++callbacks;}};
+    VIOGPU_NATIVE_SCHEDULER_NOTIFICATION n={&interface,&owner,7,{DXGK_INTERRUPT_DMA_COMPLETED,{12}}};
+    owner.admit=false;
+    assert(VioGpuNotifyNativeSchedulerAtDirql(&n));assert(callbacks==0 && records.empty());
+    owner.admit=true;n.Data.DmaCompleted.SubmissionFenceId=12;
+    assert(VioGpuNotifyNativeSchedulerAtDirql(&n));assert(callbacks==1 && records.size()==1);
+    assert(records[0].Fence==99 && records[0].Generation==7 && records[0].Adapter==reinterpret_cast<ULONG_PTR>(&owner));
+    n.Data.InterruptType=3;assert(VioGpuNotifyNativeSchedulerAtDirql(&n));assert(callbacks==2 && records.size()==1);
+    assert(!VioGpuNotifyNativeSchedulerAtDirql(nullptr));
+}
