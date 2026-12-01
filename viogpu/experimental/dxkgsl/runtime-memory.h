@@ -27,6 +27,7 @@ struct Allocation {
 };
 
 struct RenderTargetHeap;
+struct Heap;
 
 struct Device {
    explicit Device(const RuntimeContext &context, const D3DDDI_DEVICECALLBACKS &callbacks,
@@ -49,6 +50,7 @@ struct Device {
    std::mutex mutex;
    std::map<uint64_t, Allocation> allocations;
    RenderTargetHeap *render_target_heaps = nullptr;
+   Heap *heaps = nullptr;
    D3DDDICB_CREATEPAGINGQUEUE paging{};
    uint64_t paging_fence = 0;
    uint32_t submitted = 0;
