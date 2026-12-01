@@ -191,6 +191,8 @@ struct RuntimeList {
    const void *compute_root = nullptr;
    const void *pipeline = nullptr;
    uint64_t compute_output = 0;
+   const void *buffer_descriptor_heap = nullptr;
+   uint64_t compute_table = 0;
    const void *graphics_root = nullptr;
    const Resource *render_target = nullptr;
    D3D12DDI_PRIMITIVE_TOPOLOGY topology = D3D12DDI_PRIMITIVE_TOPOLOGY_UNDEFINED;

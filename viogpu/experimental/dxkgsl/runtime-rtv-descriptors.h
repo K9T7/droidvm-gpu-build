@@ -126,26 +126,26 @@ inline void APIENTRY create_rtv(D3D12DDI_HDEVICE handle, const D3D12DDIARG_CREAT
    device->report_error({device->domain.runtime_device}, E_INVALIDARG);
 }
 
-inline HRESULT copy_rtv_ranges(Device &device,
+template <typename View, typename Resolve>
+inline HRESULT copy_descriptor_ranges(Device &device,
    UINT destination_count, const D3D12DDI_CPU_DESCRIPTOR_HANDLE *destinations, const UINT *destination_sizes,
    UINT source_count, const D3D12DDI_CPU_DESCRIPTOR_HANDLE *sources, const UINT *source_sizes,
-   D3D12DDI_DESCRIPTOR_HEAP_TYPE type)
+   Resolve resolve)
 {
-   if (type != D3D12DDI_DESCRIPTOR_HEAP_TYPE_RTV ||
-       (destination_count && !destinations) || (source_count && !sources))
+   if ((destination_count && !destinations) || (source_count && !sources))
       return E_INVALIDARG;
    const std::lock_guard<std::mutex> lock(device.mutex);
    const auto size = [](const UINT *sizes, UINT index) { return sizes ? sizes[index] : 1u; };
    uint64_t total_destination = 0, total_source = 0;
    for (UINT i = 0; i < destination_count; ++i) {
       const UINT count = size(destination_sizes, i);
-      if (count && !rtv_range(device, destinations[i], count))
+      if (count && !resolve(destinations[i], count, false))
          return E_INVALIDARG;
       total_destination += count;
    }
    for (UINT i = 0; i < source_count; ++i) {
       const UINT count = size(source_sizes, i);
-      if (count && !rtv_range(device, sources[i], count))
+      if (count && !resolve(sources[i], count, true))
          return E_INVALIDARG;
       total_source += count;
    }
@@ -154,14 +154,14 @@ inline HRESULT copy_rtv_ranges(Device &device,
    // Validate every range and collect the source before any destination write.
    // Allocation failure or an invalid later range leaves all targets unchanged.
    try {
-      std::vector<RenderTargetView> values;
+      std::vector<View> values;
       if (total_source > values.max_size())
          return E_OUTOFMEMORY;
       values.reserve(static_cast<size_t>(total_source));
       for (UINT i = 0; i < source_count; ++i) {
          const UINT count = size(source_sizes, i);
          if (count) {
-            const auto *source = rtv_range(device, sources[i], count);
+            const auto *source = resolve(sources[i], count, true);
             values.insert(values.end(), source, source + count);
          }
       }
@@ -169,7 +169,7 @@ inline HRESULT copy_rtv_ranges(Device &device,
       for (UINT i = 0; i < destination_count; ++i) {
          const UINT count = size(destination_sizes, i);
          if (count) {
-            auto *destination = rtv_range(device, destinations[i], count);
+            auto *destination = resolve(destinations[i], count, false);
             std::copy_n(values.data() + offset, count, destination);
             offset += count;
          }
@@ -178,6 +178,19 @@ inline HRESULT copy_rtv_ranges(Device &device,
       return E_OUTOFMEMORY;
    }
    return S_OK;
+}
+
+inline HRESULT copy_rtv_ranges(Device &device,
+   UINT destination_count, const D3D12DDI_CPU_DESCRIPTOR_HANDLE *destinations, const UINT *destination_sizes,
+   UINT source_count, const D3D12DDI_CPU_DESCRIPTOR_HANDLE *sources, const UINT *source_sizes,
+   D3D12DDI_DESCRIPTOR_HEAP_TYPE type)
+{
+   if (type != D3D12DDI_DESCRIPTOR_HEAP_TYPE_RTV)
+      return E_INVALIDARG;
+   return copy_descriptor_ranges<RenderTargetView>(device, destination_count, destinations, destination_sizes,
+      source_count, sources, source_sizes, [&device](auto handle, UINT count, bool) {
+         return rtv_range(device, handle, count);
+      });
 }
 
 inline void APIENTRY copy_rtv_descriptors(D3D12DDI_HDEVICE handle,

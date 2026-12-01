@@ -3,6 +3,7 @@
 #include "runtime-resource-layout.h"
 #include "runtime-buffer-alias.h"
 #include "runtime-residency.h"
+#include "runtime-buffer-descriptors.h"
 #ifdef DROIDVM_EXPERIMENTAL_COMPUTE
 #include "runtime-compute.h"
 #include "runtime-color.h"
@@ -715,6 +716,16 @@ HRESULT APIENTRY fill_table(D3D12DDI_HADAPTER handle, D3D12DDI_TABLE_TYPE type, 
       table.pfnCheckResourceAllocationHandle = resource_allocation_handle;
       table.pfnGetImplicitPhysicalAdapterMask = physical_adapter_mask;
       table.pfnQueryNodeMap = query_node_map;
+      table.pfnCalcPrivateDescriptorHeapSize = descriptor_heap_size;
+      table.pfnCreateDescriptorHeap = create_descriptor_heap;
+      table.pfnDestroyDescriptorHeap = destroy_descriptor_heap;
+      table.pfnGetDescriptorSizeInBytes = descriptor_stride;
+      table.pfnGetCPUDescriptorHandleForHeapStart = cpu_descriptor_start;
+      table.pfnGetGPUDescriptorHandleForHeapStart = gpu_descriptor_start;
+      table.pfnCreateConstantBufferView = create_cbv;
+      table.pfnCreateUnorderedAccessView = create_buffer_uav;
+      table.pfnCopyDescriptors = copy_descriptors;
+      table.pfnCopyDescriptorsSimple = copy_descriptors_simple;
 #ifdef DROIDVM_EXPERIMENTAL_COMPUTE
       table.pfnCheckFormatSupport = color_format_support;
       table.pfnCheckMultisampleQualityLevels = color_sample_levels;
@@ -730,14 +741,7 @@ HRESULT APIENTRY fill_table(D3D12DDI_HADAPTER handle, D3D12DDI_TABLE_TYPE type, 
       table.pfnCalcPrivateElementLayoutSize = graphics_state_size<D3D12DDIARG_CREATEELEMENTLAYOUT>;
       table.pfnCreateElementLayout = create_graphics_state<D3D12DDIARG_CREATEELEMENTLAYOUT, D3D12DDI_HELEMENTLAYOUT>;
       table.pfnDestroyElementLayout = destroy_graphics_state<D3D12DDIARG_CREATEELEMENTLAYOUT, D3D12DDI_HELEMENTLAYOUT>;
-      table.pfnCalcPrivateDescriptorHeapSize = rtv_heap_size;
-      table.pfnCreateDescriptorHeap = create_rtv_heap;
-      table.pfnDestroyDescriptorHeap = destroy_rtv_heap;
-      table.pfnGetDescriptorSizeInBytes = rtv_stride;
-      table.pfnGetCPUDescriptorHandleForHeapStart = rtv_start;
       table.pfnCreateRenderTargetView = create_rtv;
-      table.pfnCopyDescriptors = copy_rtv_descriptors;
-      table.pfnCopyDescriptorsSimple = copy_rtv_descriptors_simple;
       table.pfnCalcPrivateRootSignatureSize = compute_root_size;
       table.pfnCreateRootSignature = create_compute_root;
       table.pfnDestroyRootSignature = [](D3D12DDI_HDEVICE, D3D12DDI_HROOTSIGNATURE handle) {
@@ -782,6 +786,8 @@ HRESULT APIENTRY fill_table(D3D12DDI_HADAPTER handle, D3D12DDI_TABLE_TYPE type, 
       table.pfnSetPipelineState = set_compute_pipeline;
       table.pfnSetComputeRootSignature = set_compute_root;
       table.pfnSetComputeRootUnorderedAccessView = set_compute_uav;
+      table.pfnSetDescriptorHeaps = set_descriptor_heaps;
+      table.pfnSetComputeRootDescriptorTable = set_compute_table;
       table.pfnClearRootArguments = clear_root_arguments;
       table.pfnDispatch = record_dispatch;
 #endif

@@ -4,11 +4,12 @@
 #include "adreno-compute-packet.h"
 #include "dxbc-compute.h"
 #include "runtime-copy.h"
+#include "runtime-buffer-descriptors.h"
 #include "runtime-graphics-state.h"
 
 namespace droidvm::adreno {
 
-struct RuntimeRoot { Device *device; bool compute; };
+struct RuntimeRoot { Device *device; bool compute; bool table = false; };
 struct RuntimeShader {
    Device *device;
    const RuntimeRoot *root;
@@ -34,13 +35,22 @@ inline bool valid_compute_root(const D3D12DDIARG_CREATE_ROOT_SIGNATURE_0001 *req
    if (desc.NumStaticSamplers)
       return false;
    if (!desc.NumParameters)
-      return !(desc.Flags & ~D3D12DDI_ROOT_SIGNATURE_FLAG_ALLOW_INPUT_ASSEMBLER_INPUT_LAYOUT);
+      return !(static_cast<UINT>(desc.Flags) &
+         ~static_cast<UINT>(D3D12DDI_ROOT_SIGNATURE_FLAG_ALLOW_INPUT_ASSEMBLER_INPUT_LAYOUT));
    if (desc.Flags || desc.NumParameters != 1 || !desc.pRootParameters)
       return false;
    const auto &parameter = *desc.pRootParameters;
-   return parameter.ParameterType == D3D12DDI_ROOT_PARAMETER_TYPE_UAV &&
-      parameter.ShaderVisibility == D3D12DDI_SHADER_VISIBILITY_ALL &&
-      !parameter.Descriptor.ShaderRegister && !parameter.Descriptor.RegisterSpace;
+   if (parameter.ShaderVisibility != D3D12DDI_SHADER_VISIBILITY_ALL)
+      return false;
+   if (parameter.ParameterType == D3D12DDI_ROOT_PARAMETER_TYPE_UAV)
+      return !parameter.Descriptor.ShaderRegister && !parameter.Descriptor.RegisterSpace;
+   if (parameter.ParameterType != D3D12DDI_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE ||
+       parameter.DescriptorTable.NumDescriptorRanges != 1 || !parameter.DescriptorTable.pDescriptorRanges)
+      return false;
+   const auto &range = parameter.DescriptorTable.pDescriptorRanges[0];
+   return range.RangeType == D3D12DDI_DESCRIPTOR_RANGE_TYPE_UAV && range.NumDescriptors == 1 &&
+      !range.BaseShaderRegister && !range.RegisterSpace &&
+      (!range.OffsetInDescriptorsFromTableStart || range.OffsetInDescriptorsFromTableStart == UINT32_MAX);
 }
 
 inline SIZE_T APIENTRY compute_root_size(D3D12DDI_HDEVICE handle,
@@ -55,7 +65,9 @@ inline HRESULT APIENTRY create_compute_root(D3D12DDI_HDEVICE handle,
    if (!root.pDrvPrivate || !compute_root_size(handle, request))
       return E_INVALIDARG;
    new (root.pDrvPrivate) RuntimeRoot{
-      static_cast<Device *>(handle.pDrvPrivate), request->pRootSignature->NumParameters == 1};
+      static_cast<Device *>(handle.pDrvPrivate), request->pRootSignature->NumParameters == 1,
+      request->pRootSignature->NumParameters == 1 && request->pRootSignature->pRootParameters[0].ParameterType ==
+         D3D12DDI_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE};
    return S_OK;
 }
 
@@ -147,6 +159,7 @@ inline void APIENTRY set_compute_root(D3D12DDI_HCOMMANDLIST handle, D3D12DDI_HRO
    }
    list->compute_root = root;
    list->compute_output = 0;
+   list->compute_table = 0;
 }
 
 inline void APIENTRY set_compute_pipeline(D3D12DDI_HCOMMANDLIST handle, D3D12DDI_HPIPELINESTATE pipeline_handle)
@@ -167,11 +180,52 @@ inline void APIENTRY set_compute_uav(D3D12DDI_HCOMMANDLIST handle, UINT index, D
    auto *list = static_cast<RuntimeList *>(handle.pDrvPrivate);
    if (!list)
       return;
-   if (!list->compute_root || index || (address & 3)) {
+   const auto *root = static_cast<const RuntimeRoot *>(list->compute_root);
+   if (!root || root->table || index || (address & 3)) {
       list_error(*list, E_INVALIDARG);
       return;
    }
    list->compute_output = address;
+}
+
+inline void APIENTRY set_descriptor_heaps(D3D12DDI_HCOMMANDLIST handle, UINT count,
+   D3D12DDI_HDESCRIPTORHEAP *heaps)
+{
+   auto *list = static_cast<RuntimeList *>(handle.pDrvPrivate);
+   if (!list || FAILED(list->status))
+      return;
+   bool valid = !list->closed && count <= 1 && (!count || heaps);
+   {
+      const std::lock_guard<std::mutex> lock(list->device->mutex);
+      const auto *heap = valid && count ? find_buffer_descriptor_heap(*list->device, heaps[0].pDrvPrivate) : nullptr;
+      valid = valid && (!count || (heap && (heap->flags & D3D12DDI_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE)));
+      if (valid) {
+         if (list->buffer_descriptor_heap != heap)
+            list->compute_table = 0;
+         list->buffer_descriptor_heap = heap;
+      }
+   }
+   if (!valid)
+      list_error(*list, E_INVALIDARG);
+}
+
+inline void APIENTRY set_compute_table(D3D12DDI_HCOMMANDLIST handle, UINT index,
+   D3D12DDI_GPU_DESCRIPTOR_HANDLE descriptor)
+{
+   auto *list = static_cast<RuntimeList *>(handle.pDrvPrivate);
+   if (!list || FAILED(list->status))
+      return;
+   const auto *root = static_cast<const RuntimeRoot *>(list->compute_root);
+   bool valid = !list->closed && root && root->table && !index;
+   {
+      const std::lock_guard<std::mutex> lock(list->device->mutex);
+      auto *heap = find_buffer_descriptor_heap(*list->device, list->buffer_descriptor_heap);
+      valid = valid && heap && gpu_buffer_descriptor(*heap, descriptor.ptr);
+      if (valid)
+         list->compute_table = descriptor.ptr;
+   }
+   if (!valid)
+      list_error(*list, E_INVALIDARG);
 }
 
 inline void APIENTRY clear_root_arguments(D3D12DDI_HCOMMANDLIST handle)
@@ -184,6 +238,7 @@ inline void APIENTRY clear_root_arguments(D3D12DDI_HCOMMANDLIST handle)
       return;
    }
    list->compute_output = 0;
+   list->compute_table = 0;
 }
 
 inline void APIENTRY record_dispatch(D3D12DDI_HCOMMANDLIST handle, UINT x, UINT y, UINT z)
@@ -192,23 +247,36 @@ inline void APIENTRY record_dispatch(D3D12DDI_HCOMMANDLIST handle, UINT x, UINT 
    if (!list || FAILED(list->status) || !x || !y || !z)
       return;
    const auto *pipeline = static_cast<const RuntimePipeline *>(list->pipeline);
-   if (list->closed || !pipeline || !pipeline->spirv || pipeline->root != list->compute_root || !list->compute_output ||
+   if (list->closed || !pipeline || !pipeline->spirv || pipeline->root != list->compute_root || (!list->compute_output && !list->compute_table) ||
        list->flags != D3D12DDI_COMMAND_QUEUE_FLAG_COMPUTE || x > 65535 || y > 65535 || z > 65535) {
       list_error(*list, E_INVALIDARG);
       return;
    }
    auto &device = *list->device;
-   const uint64_t address = list->compute_output;
+   uint64_t address = list->compute_output;
+   uint64_t descriptor_bytes = UINT64_MAX;
    HRESULT status = E_INVALIDARG;
    {
       const std::lock_guard<std::mutex> lock(device.mutex);
+      if (pipeline->root->table) {
+         auto *heap = find_buffer_descriptor_heap(device, list->buffer_descriptor_heap);
+         const auto *view = heap ? gpu_buffer_descriptor(*heap, list->compute_table) : nullptr;
+         if (!view || view->kind != BufferDescriptorKind::uav || view->stride != 4 ||
+             !live_buffer_descriptor(device, *view)) {
+            // Report outside the device lock, like the root-UAV address path.
+            address = 0;
+         } else {
+            address = view->address;
+            descriptor_bytes = view->bytes;
+         }
+      }
       auto after = device.allocations.upper_bound(address);
       if (after != device.allocations.begin()) {
          auto &allocation = std::prev(after)->second;
          const uint64_t offset = address - allocation.address;
          if (offset < allocation.uav_bytes && allocation.uav_bytes - offset >= sizeof(uint32_t)) {
             try {
-               const auto bytes = static_cast<uint32_t>(allocation.uav_bytes - offset);
+               const auto bytes = static_cast<uint32_t>(std::min(allocation.uav_bytes - offset, descriptor_bytes));
                list->operations.emplace_back(RecordedDispatch{
                   list->copies.size(), &allocation, address, bytes, {x, y, z}, pipeline->spirv});
                status = S_OK;
