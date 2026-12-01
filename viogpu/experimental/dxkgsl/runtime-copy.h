@@ -13,25 +13,38 @@ namespace droidvm::adreno {
 
 struct Resource;
 
-struct Heap {
+// Stable allocation metadata outlives the runtime-owned heap slot when a
+// resource-only buffer captures part of a committed buffer's GPU VA.
+struct HeapStorage {
    Device *device;
    Allocation *allocation;
    bool cpu_visible;
+};
+
+struct Heap : HeapStorage {
+   Heap(Device *owner, Allocation *memory, bool visible, Resource *paired = nullptr,
+        Heap *following = nullptr, std::shared_ptr<HeapStorage> backing = {})
+      : HeapStorage{owner, memory, visible}, resource(paired), next(following), storage(std::move(backing)) {}
    Resource *resource = nullptr;
    Heap *next = nullptr;
+   std::shared_ptr<HeapStorage> storage{};
 };
 
 struct Resource {
-   Heap *heap;
+   HeapStorage *heap;
    uint64_t bytes;
    uint32_t width = 0;
    uint32_t height = 0;
    uint32_t pitch = 0;
    DXGI_FORMAT format = DXGI_FORMAT_UNKNOWN;
+   std::shared_ptr<HeapStorage> storage{};
+   uint64_t offset = 0;
+   bool captured = false;
+   Resource *next = nullptr;
 };
 
-// The caller holds device.mutex. Raw UMD handles are compared against live
-// registered objects before they are dereferenced.
+// The caller holds device.mutex. Compare raw UMD handles to live registered
+// objects before dereferencing them; resource aliases have independent slots.
 inline Heap *find_heap(Device &device, const void *handle)
 {
    for (auto *heap = device.heaps; heap; heap = heap->next)
@@ -40,14 +53,37 @@ inline Heap *find_heap(Device &device, const void *handle)
    return nullptr;
 }
 
-inline Heap *find_resource_heap(Device &device, const void *handle)
+inline Resource *find_resource(Device &device, const void *handle)
 {
-   if (!handle)
-      return nullptr;
-   for (auto *heap = device.heaps; heap; heap = heap->next)
-      if (heap->resource == handle)
-         return heap;
+   for (auto *resource = device.resources; resource; resource = resource->next)
+      if (resource == handle)
+         return resource;
    return nullptr;
+}
+
+inline void register_resource(Device &device, Resource &resource)
+{
+   resource.next = device.resources;
+   device.resources = &resource;
+}
+
+inline void unregister_resource(Device &device, Resource &resource)
+{
+   for (auto **slot = &device.resources; *slot; slot = &(*slot)->next)
+      if (*slot == &resource) {
+         *slot = resource.next;
+         return;
+      }
+}
+
+inline HRESULT release_heap_storage(std::shared_ptr<HeapStorage> &storage)
+{
+   if (!storage || storage.use_count() != 1)
+      return S_OK;
+   const HRESULT status = free_allocation(*storage->device, *storage->allocation);
+   if (FAILED(status))
+      storage->allocation->associated = false;
+   return status;
 }
 
 inline bool supported_color_format(DXGI_FORMAT format)
@@ -435,25 +471,25 @@ inline void APIENTRY runtime_record_copy(D3D12DDI_HCOMMANDLIST handle,
       return;
    const auto &src = source.BaseAddress.UMD;
    const auto &dst = destination.BaseAddress.UMD;
-   auto *from = static_cast<Resource *>(src.hResource.pDrvPrivate);
-   auto *to = static_cast<Resource *>(dst.hResource.pDrvPrivate);
-   if (list->closed || !from || !to || from->heap->device != list->device ||
-       to->heap->device != list->device || from->pitch || to->pitch ||
-       from->heap->allocation == to->heap->allocation) {
-      list_error(*list, E_INVALIDARG);
-      return;
+   HRESULT status = E_INVALIDARG;
+   {
+      const std::lock_guard<std::mutex> lock(list->device->mutex);
+      const auto *from = find_resource(*list->device, src.hResource.pDrvPrivate);
+      const auto *to = find_resource(*list->device, dst.hResource.pDrvPrivate);
+      if (!list->closed && from && to && !from->pitch && !to->pitch &&
+          from->heap->allocation != to->heap->allocation) {
+         RecordedCopy copy{from->heap->allocation, to->heap->allocation, {}};
+         if (encode_buffer_copy({copy.source->address + from->offset, from->bytes, src.Offset},
+                                {copy.destination->address + to->offset, to->bytes, dst.Offset}, bytes, copy.commands)) {
+            try {
+               list->copies.push_back(copy);
+               status = S_OK;
+            } catch (const std::bad_alloc &) { status = E_OUTOFMEMORY; }
+         }
+      }
    }
-   RecordedCopy copy{from->heap->allocation, to->heap->allocation, {}};
-   if (!encode_buffer_copy({copy.source->address, from->bytes, src.Offset},
-                           {copy.destination->address, to->bytes, dst.Offset}, bytes, copy.commands)) {
-      list_error(*list, E_INVALIDARG);
-      return;
-   }
-   try {
-      list->copies.push_back(copy);
-   } catch (const std::bad_alloc &) {
-      list_error(*list, E_OUTOFMEMORY);
-   }
+   if (FAILED(status))
+      list_error(*list, status);
 }
 
 inline void APIENTRY runtime_close_list(D3D12DDI_HCOMMANDLIST handle)

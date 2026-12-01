@@ -1,6 +1,7 @@
 /* SPDX-License-Identifier: MIT */
 #include "runtime-copy.h"
 #include "runtime-resource-layout.h"
+#include "runtime-buffer-alias.h"
 #include "runtime-residency.h"
 #ifdef DROIDVM_EXPERIMENTAL_COMPUTE
 #include "runtime-compute.h"
@@ -277,9 +278,49 @@ bool valid_independent_heap(const D3D12DDIARG_CREATEHEAP_0001 &heap)
       heap.CPUPageProperty <= D3D12DDI_CPU_PAGE_PROPERTY_WRITE_BACK;
 }
 
+bool valid_alias_description(const D3D12DDIARG_CREATERESOURCE_0003 &resource)
+{
+#ifndef DROIDVM_EXPERIMENTAL_COMPUTE
+   auto logical = resource;
+   logical.ReuseBufferGPUVA = {};
+   return resource.ReuseBufferGPUVA.BaseAddress.UMD.hResource.pDrvPrivate && valid_buffer(logical);
+#else
+   // Root UAV and index paths currently keep one range per Allocation. Do not
+   // admit ambiguous logical extents into those profiles until that changes.
+   (void)resource;
+   return false;
+#endif
+}
+
+HRESULT create_buffer_alias(Device &device, D3D12DDI_HHEAP heap,
+                            const D3D12DDIARG_CREATERESOURCE_0003 *request,
+                            const D3D12DDI_CLEAR_VALUES *clear, D3D12DDI_HRESOURCE output)
+{
+   if (!request || heap.pDrvPrivate || clear || !output.pDrvPrivate)
+      return E_INVALIDARG;
+   if (!valid_alias_description(*request))
+      return DXGI_ERROR_UNSUPPORTED;
+   const auto desc = *request;
+   const std::lock_guard<std::mutex> lock(device.mutex);
+   const auto &placement = desc.ReuseBufferGPUVA.BaseAddress.UMD;
+   const auto *parent = find_resource(device, placement.hResource.pDrvPrivate);
+   uint64_t offset = 0;
+   if (!parent || !alias_resource_slot_free(device, output.pDrvPrivate) ||
+       FAILED(buffer_alias_span(*parent, placement.Offset, desc.Width, offset)))
+      return E_INVALIDARG;
+   auto *child = new (output.pDrvPrivate) Resource{
+      parent->heap, desc.Width, static_cast<uint32_t>(desc.Width), 1, 0, DXGI_FORMAT_UNKNOWN,
+      parent->storage, offset, true};
+   register_resource(device, *child);
+   return S_OK;
+}
+
 D3D12DDI_HEAP_AND_RESOURCE_SIZES APIENTRY heap_size(D3D12DDI_HDEVICE handle,
    const D3D12DDIARG_CREATEHEAP_0001 *heap, const D3D12DDIARG_CREATERESOURCE_0003 *resource)
 {
+   if (handle.pDrvPrivate && !heap && resource)
+      return valid_alias_description(*resource) ? D3D12DDI_HEAP_AND_RESOURCE_SIZES{0, sizeof(Resource)}
+                                                : D3D12DDI_HEAP_AND_RESOURCE_SIZES{};
    if (handle.pDrvPrivate && heap && !resource)
       return valid_independent_heap(*heap) ? D3D12DDI_HEAP_AND_RESOURCE_SIZES{sizeof(Heap), 0}
                                            : D3D12DDI_HEAP_AND_RESOURCE_SIZES{};
@@ -297,8 +338,14 @@ void APIENTRY allocation_info(D3D12DDI_HDEVICE handle, const D3D12DDIARG_CREATER
    *out = {};
    if (!handle.pDrvPrivate || !resource || node_mask > 1 || !supported_committed_alignment(alignment))
       return;
-   const uint32_t pitch = image_pitch(*resource);
-   const uint64_t size = resource_bytes(*resource, pitch);
+   auto logical = *resource;
+   if (logical.ReuseBufferGPUVA.BaseAddress.UMD.hResource.pDrvPrivate) {
+      if (!valid_alias_description(logical))
+         return;
+      logical.ReuseBufferGPUVA = {};
+   }
+   const uint32_t pitch = image_pitch(logical);
+   const uint64_t size = resource_bytes(logical, pitch);
    if (!size)
       return;
    *out = committed_resource_allocation_info(size, pitch != 0);
@@ -310,7 +357,11 @@ HRESULT APIENTRY create_heap(D3D12DDI_HDEVICE handle, const D3D12DDIARG_CREATEHE
    D3D12DDI_HRESOURCE resource_handle)
 {
    auto *device = static_cast<Device *>(handle.pDrvPrivate);
-   if (!device || !desc || !heap_handle.pDrvPrivate)
+   if (!device)
+      return E_INVALIDARG;
+   if (!desc)
+      return create_buffer_alias(*device, heap_handle, resource, clear, resource_handle);
+   if (!heap_handle.pDrvPrivate)
       return E_INVALIDARG;
    if (!resource) {
       if (resource_handle.pDrvPrivate || runtime_resource.handle || clear)
@@ -320,13 +371,17 @@ HRESULT APIENTRY create_heap(D3D12DDI_HDEVICE handle, const D3D12DDIARG_CREATEHE
       const std::lock_guard<std::mutex> lock(device->mutex);
       if (find_heap(*device, heap_handle.pDrvPrivate))
          return E_INVALIDARG;
+      std::shared_ptr<HeapStorage> storage;
+      try { storage = std::make_shared<HeapStorage>(HeapStorage{
+         device, nullptr, desc->CPUPageProperty != D3D12DDI_CPU_PAGE_PROPERTY_NOT_AVAILABLE}); }
+      catch (const std::bad_alloc &) { return E_OUTOFMEMORY; }
       Allocation *allocation = nullptr;
       const HRESULT status = allocate(*device, desc->ByteSize, heap_alignment, nullptr, &allocation);
       if (FAILED(status))
          return status;
+      storage->allocation = allocation;
       auto *heap = new (heap_handle.pDrvPrivate) Heap{
-         device, allocation, desc->CPUPageProperty != D3D12DDI_CPU_PAGE_PROPERTY_NOT_AVAILABLE,
-         nullptr, device->heaps};
+         device, allocation, storage->cpu_visible, nullptr, device->heaps, storage};
       device->heaps = heap;
       return S_OK;
    }
@@ -347,8 +402,12 @@ HRESULT APIENTRY create_heap(D3D12DDI_HDEVICE handle, const D3D12DDIARG_CREATEHE
    if (bytes < rounded || bytes > (UINT32_MAX & ~(heap_alignment - 1)) || bytes % heap_alignment)
       return E_INVALIDARG;
    const std::lock_guard<std::mutex> lock(device->mutex);
-   if (find_heap(*device, heap_handle.pDrvPrivate) || find_resource_heap(*device, resource_handle.pDrvPrivate))
+   if (find_heap(*device, heap_handle.pDrvPrivate) || find_resource(*device, resource_handle.pDrvPrivate))
       return E_INVALIDARG;
+   std::shared_ptr<HeapStorage> storage;
+   try { storage = std::make_shared<HeapStorage>(HeapStorage{
+      device, nullptr, desc->CPUPageProperty != D3D12DDI_CPU_PAGE_PROPERTY_NOT_AVAILABLE}); }
+   catch (const std::bad_alloc &) { return E_OUTOFMEMORY; }
    Allocation *allocation = nullptr;
    const HRESULT status = allocate(*device, bytes, heap_alignment, runtime_resource.handle, &allocation);
    if (FAILED(status))
@@ -357,11 +416,13 @@ HRESULT APIENTRY create_heap(D3D12DDI_HDEVICE handle, const D3D12DDIARG_CREATEHE
       allocation->uav_bytes = resource->Width;
    if (!pitch)
       allocation->buffer_bytes = size;
+   storage->allocation = allocation;
    auto *heap = new (heap_handle.pDrvPrivate)
-      Heap{device, allocation, desc->CPUPageProperty != D3D12DDI_CPU_PAGE_PROPERTY_NOT_AVAILABLE,
-           static_cast<Resource *>(resource_handle.pDrvPrivate), device->heaps};
-   new (resource_handle.pDrvPrivate) Resource{heap, size, static_cast<uint32_t>(resource->Width),
-                                             resource->Height, pitch, resource->Format};
+      Heap{device, allocation, storage->cpu_visible,
+           static_cast<Resource *>(resource_handle.pDrvPrivate), device->heaps, storage};
+   auto *created = new (resource_handle.pDrvPrivate) Resource{storage.get(), size,
+      static_cast<uint32_t>(resource->Width), resource->Height, pitch, resource->Format, storage};
+   register_resource(*device, *created);
    device->heaps = heap;
    return S_OK;
 }
@@ -375,19 +436,23 @@ void APIENTRY destroy_heap(D3D12DDI_HDEVICE handle, D3D12DDI_HHEAP heap_handle, 
    {
       const std::lock_guard<std::mutex> lock(device->mutex);
       auto *heap = find_heap(*device, heap_handle.pDrvPrivate);
-      if (heap && heap->resource == resource.pDrvPrivate) {
-         status = free_allocation(*device, *heap->allocation);
-         if (FAILED(status))
-            heap->allocation->associated = false;
-         for (auto **slot = &device->heaps; *slot; slot = &(*slot)->next) {
-            if (*slot == heap) {
-               *slot = heap->next;
-               break;
-            }
+      auto *res = find_resource(*device, resource.pDrvPrivate);
+      if (!heap_handle.pDrvPrivate && res && res->captured) {
+         auto storage = res->storage;
+         unregister_resource(*device, *res);
+         res->~Resource();
+         status = release_heap_storage(storage);
+      } else if (heap && heap->resource == resource.pDrvPrivate &&
+                 (!heap->resource || (res && res->heap == heap->storage.get()))) {
+         auto storage = heap->storage;
+         for (auto **slot = &device->heaps; *slot; slot = &(*slot)->next)
+            if (*slot == heap) { *slot = heap->next; break; }
+         if (res) {
+            unregister_resource(*device, *res);
+            res->~Resource();
          }
-         if (heap->resource)
-            heap->resource->~Resource();
          heap->~Heap();
+         status = release_heap_storage(storage);
       }
    }
    if (FAILED(status))
@@ -521,15 +586,22 @@ HRESULT APIENTRY create_list(D3D12DDI_HDEVICE handle, const D3D12DDIARG_CREATE_C
 
 D3D12DDI_GPU_VIRTUAL_ADDRESS APIENTRY resource_address(D3D12DDI_HDEVICE handle, D3D12DDI_HRESOURCE resource)
 {
-   const auto *buffer = static_cast<const Resource *>(resource.pDrvPrivate);
-   return buffer && !buffer->pitch && buffer->heap->device == handle.pDrvPrivate
-      ? buffer->heap->allocation->address : 0;
+   auto *device = static_cast<Device *>(handle.pDrvPrivate);
+   if (!device)
+      return 0;
+   const std::lock_guard<std::mutex> lock(device->mutex);
+   const auto *buffer = find_resource(*device, resource.pDrvPrivate);
+   return buffer && !buffer->pitch ? buffer->heap->allocation->address + buffer->offset : 0;
 }
 
 D3DKMT_HANDLE APIENTRY resource_allocation_handle(D3D12DDI_HDEVICE handle, D3D10DDI_HRESOURCE resource)
 {
-   const auto *res = static_cast<const Resource *>(resource.pDrvPrivate);
-   return res && res->heap->device == handle.pDrvPrivate ? res->heap->allocation->handle : 0;
+   auto *device = static_cast<Device *>(handle.pDrvPrivate);
+   if (!device)
+      return 0;
+   const std::lock_guard<std::mutex> lock(device->mutex);
+   const auto *res = find_resource(*device, resource.pDrvPrivate);
+   return res ? res->heap->allocation->handle : 0;
 }
 
 UINT APIENTRY physical_adapter_mask(D3D12DDI_HDEVICE handle)

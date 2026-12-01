@@ -20,11 +20,13 @@ struct ResidencyBatch {
          for (UINT i = 0; i < count; ++i) {
             if (!objects[i].Handle)
                return E_INVALIDARG;
-            const Heap *heap;
+            const HeapStorage *heap;
             if (objects[i].Type == D3D12DDI_HT_HEAP)
                heap = find_heap(device, objects[i].Handle);
-            else if (objects[i].Type == D3D12DDI_HT_0012_RESOURCE)
-               heap = find_resource_heap(device, objects[i].Handle);
+            else if (objects[i].Type == D3D12DDI_HT_0012_RESOURCE) {
+               const auto *resource = find_resource(device, objects[i].Handle);
+               heap = resource ? resource->heap : nullptr;
+            }
             else
                return DXGI_ERROR_UNSUPPORTED;
             if (!heap || heap->device != &device || !heap->allocation->handle)
