@@ -131,7 +131,9 @@ size_t compile_graphics_stage(const uint32_t *spirv, size_t words, uint32_t gpu_
 struct fixture_binding {
    uint64_t output_address;
    uint32_t output_bytes;
+   const struct ComputeRootData *root_data;
    unsigned stores;
+   unsigned loads;
    bool unsupported;
 };
 
@@ -145,13 +147,15 @@ static bool lower_fixture_descriptor(nir_builder *builder, nir_instr *instr, voi
    nir_def *replacement;
    switch (resource->intrinsic) {
    case nir_intrinsic_vulkan_resource_index:
-      if (nir_intrinsic_desc_set(resource) || nir_intrinsic_binding(resource) ||
+      if (nir_intrinsic_desc_set(resource) || nir_intrinsic_binding(resource) > 1 ||
+          (nir_intrinsic_binding(resource) == 1 && (!binding->root_data ||
+             (!binding->root_data->address && !binding->root_data->constant_count))) ||
           !nir_src_is_const(resource->src[0]) || nir_src_as_uint(resource->src[0]) ||
           resource->def.num_components != 2 || resource->def.bit_size != 32) {
          binding->unsupported = true;
          return false;
       }
-      replacement = nir_imm_zero(builder, 2, 32);
+      replacement = nir_vec2(builder, nir_imm_int(builder, nir_intrinsic_binding(resource)), nir_imm_int(builder, 0));
       break;
    case nir_intrinsic_load_vulkan_descriptor:
       replacement = resource->src[0].ssa;
@@ -160,6 +164,44 @@ static bool lower_fixture_descriptor(nir_builder *builder, nir_instr *instr, voi
       return false;
    }
    nir_def_replace(&resource->def, replacement);
+   return true;
+}
+
+static bool lower_fixture_cbv(nir_builder *builder, nir_instr *instr, void *data)
+{
+   if (instr->type != nir_instr_type_intrinsic)
+      return false;
+   nir_intrinsic_instr *load = nir_instr_as_intrinsic(instr);
+   if (load->intrinsic != nir_intrinsic_load_ubo)
+      return false;
+   struct fixture_binding *binding = data;
+   const struct ComputeRootData *root = binding->root_data;
+   const unsigned count = load->def.num_components;
+   if (!root || !nir_src_is_const(load->src[0]) || nir_src_as_uint(load->src[0]) != 1 ||
+       !nir_src_is_const(load->src[1]) || load->def.bit_size != 32 || !count || count > 4) {
+      binding->unsupported = true;
+      return false;
+   }
+   const uint32_t offset = nir_src_as_uint(load->src[1]);
+   const uint32_t bytes = root->constant_count ? root->constant_count * 4 : root->bytes;
+   if (offset % 4 || offset > bytes || count * 4 > bytes - offset) {
+      binding->unsupported = true;
+      return false;
+   }
+   builder->cursor = nir_before_instr(instr);
+   nir_def *replacement;
+   if (root->constant_count) {
+      nir_def *values[4];
+      for (unsigned i = 0; i < count; ++i)
+         values[i] = nir_imm_int(builder, root->constants[offset / 4 + i]);
+      replacement = nir_vec(builder, values, count);
+   } else {
+      replacement = nir_load_global_offset(builder, count, 32,
+         nir_imm_int64(builder, root->address), nir_imm_int(builder, offset),
+         .access = ACCESS_NON_WRITEABLE, .align_mul = 4, .align_offset = 0);
+   }
+   nir_def_replace(&load->def, replacement);
+   ++binding->loads;
    return true;
 }
 
@@ -176,6 +218,17 @@ static bool lower_fixture_uav(nir_builder *builder, nir_instr *instr, void *data
       switch (store->intrinsic) {
       case nir_intrinsic_load_workgroup_id:
       case nir_intrinsic_load_local_invocation_id:
+         break;
+      case nir_intrinsic_load_global_offset:
+         if (binding->root_data && binding->root_data->address && binding->loads &&
+             nir_src_is_const(store->src[0]) &&
+             nir_src_as_uint(store->src[0]) == binding->root_data->address &&
+             nir_src_is_const(store->src[1]) && !nir_intrinsic_offset_shift(store) &&
+             store->def.bit_size == 32 && store->def.num_components <= 4 &&
+             nir_src_as_uint(store->src[1]) <= binding->root_data->bytes &&
+             store->def.num_components * 4 <= binding->root_data->bytes - nir_src_as_uint(store->src[1]))
+            break;
+         binding->unsupported = true;
          break;
       default:
          binding->unsupported = true;
@@ -212,14 +265,15 @@ static bool lower_fixture_uav(nir_builder *builder, nir_instr *instr, void *data
 #endif
 
 static int compile_shader(const struct fd_dev_id gpu, uint64_t output_address, uint32_t output_bytes,
-                          const uint32_t *spirv, size_t spirv_words,
+                          const struct ComputeRootData *root_data, const uint32_t *spirv, size_t spirv_words,
                           uint64_t shader_address, uint64_t completion_address,
                           const uint32_t groups[3], uint32_t *stream, size_t stream_capacity,
                           void *binary, size_t binary_capacity, size_t *binary_size)
 {
 #ifdef DROIDVM_DXBC_FIXTURE
-   struct fixture_binding binding = {.output_address = output_address, .output_bytes = output_bytes};
+   struct fixture_binding binding = {.output_address = output_address, .output_bytes = output_bytes, .root_data = root_data};
 #else
+   (void)root_data;
    (void)output_address;
    (void)output_bytes;
    (void)shader_address;
@@ -241,6 +295,7 @@ static int compile_shader(const struct fd_dev_id gpu, uint64_t output_address, u
 
    glsl_type_singleton_init_or_ref();
    const struct spirv_to_nir_options input_options = {
+      .ubo_addr_format = nir_address_format_32bit_index_offset,
       .ssbo_addr_format = nir_address_format_32bit_index_offset,
       .phys_ssbo_addr_format = nir_address_format_64bit_global,
       .global_addr_format = nir_address_format_64bit_global,
@@ -263,7 +318,12 @@ static int compile_shader(const struct fd_dev_id gpu, uint64_t output_address, u
                nir_address_format_64bit_global_32bit_offset);
 #ifdef DROIDVM_DXBC_FIXTURE
       NIR_PASS(_, nir, nir_lower_explicit_io, nir_var_mem_ssbo, nir_address_format_32bit_index_offset);
+      NIR_PASS(_, nir, nir_lower_explicit_io, nir_var_mem_ubo, nir_address_format_32bit_index_offset);
       nir_shader_instructions_pass(nir, lower_fixture_descriptor, nir_metadata_control_flow, &binding);
+      NIR_PASS(_, nir, nir_opt_copy_prop);
+      NIR_PASS(_, nir, nir_opt_constant_folding);
+      NIR_PASS(_, nir, nir_opt_dce);
+      nir_shader_instructions_pass(nir, lower_fixture_cbv, nir_metadata_none, &binding);
       NIR_PASS(_, nir, nir_opt_copy_prop);
       NIR_PASS(_, nir, nir_opt_constant_folding);
       NIR_PASS(_, nir, nir_opt_dce);
@@ -277,6 +337,7 @@ static int compile_shader(const struct fd_dev_id gpu, uint64_t output_address, u
          return -1;
       }
       nir->info.num_ssbos = 0;
+      nir->info.num_ubos = 0;
       printf("DXBC UAV lowered address=0x%llx\n", (unsigned long long)binding.output_address);
 #endif
       nir_shader_gather_info(nir, nir_shader_get_entrypoint(nir));
@@ -331,8 +392,9 @@ size_t compile_compute_probe(uint32_t gpu_id, uint64_t chip_id, uint64_t output_
                                  binary, binary_capacity, binary_size);
 }
 
-size_t compile_compute_kernel(const uint32_t *spirv, size_t spirv_words, uint32_t gpu_id, uint64_t chip_id,
+size_t compile_compute_kernel_with_root_data(const uint32_t *spirv, size_t spirv_words, uint32_t gpu_id, uint64_t chip_id,
                               uint64_t output_address, uint32_t output_bytes,
+                              const struct ComputeRootData *root_data,
                               uint64_t shader_address, uint64_t completion_address,
                               const uint32_t groups[3], uint32_t *stream, size_t stream_capacity, void *binary,
                               size_t binary_capacity, size_t *binary_size)
@@ -340,13 +402,28 @@ size_t compile_compute_kernel(const uint32_t *spirv, size_t spirv_words, uint32_
    if (!spirv || !spirv_words || !binary_size || !output_address || (output_address & 3) ||
        output_bytes < sizeof(uint32_t) || output_bytes > UINT64_MAX - output_address || !chip_id)
       return 0;
+   if (root_data && (root_data->constant_count > 16 ||
+       (root_data->constant_count && root_data->address) ||
+       (root_data->address && ((root_data->address & 255) || !root_data->bytes ||
+          root_data->bytes > 65536 || root_data->bytes > UINT64_MAX - root_data->address))))
+      return 0;
    *binary_size = 0;
    const struct fd_dev_id gpu = {.gpu_id = gpu_id, .chip_id = chip_id};
-   const int result = compile_shader(gpu, output_address, output_bytes, spirv, spirv_words,
+   const int result = compile_shader(gpu, output_address, output_bytes, root_data, spirv, spirv_words,
                                      shader_address, completion_address, groups, stream, stream_capacity,
                                      binary, binary_capacity, binary_size);
    return result > 0 ? (size_t)result : 0;
 }
+size_t compile_compute_kernel(const uint32_t *spirv, size_t spirv_words, uint32_t gpu_id, uint64_t chip_id,
+                              uint64_t output_address, uint32_t output_bytes,
+                              uint64_t shader_address, uint64_t completion_address,
+                              const uint32_t groups[3], uint32_t *stream, size_t stream_capacity, void *binary,
+                              size_t binary_capacity, size_t *binary_size)
+{
+   return compile_compute_kernel_with_root_data(spirv, spirv_words, gpu_id, chip_id, output_address, output_bytes,
+      NULL, shader_address, completion_address, groups, stream, stream_capacity, binary, binary_capacity, binary_size);
+}
+
 #endif
 
 #ifndef DROIDVM_COMPUTE_RUNTIME
@@ -381,7 +458,7 @@ int main(int argc, char **argv)
    (void)argc;
    (void)argv;
    const struct fd_dev_id gpu = {.gpu_id = 6850, .chip_id = UINT64_C(0x44050000)};
-   return compile_shader(gpu, 0, 0, shader_words, ARRAY_SIZE(shader_words), 0, 0, NULL, NULL, 0,
+   return compile_shader(gpu, 0, 0, NULL, shader_words, ARRAY_SIZE(shader_words), 0, 0, NULL, NULL, 0,
                          NULL, 0, NULL) < 0 ? 1 : 0;
 #endif
 }

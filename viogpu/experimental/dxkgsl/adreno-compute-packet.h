@@ -61,6 +61,21 @@ size_t compile_compute_probe(uint32_t gpu_id, uint64_t chip_id, uint64_t output_
                              uint64_t shader_address, uint64_t completion_address,
                              uint32_t *stream, size_t stream_capacity,
                              void *binary, size_t binary_capacity, size_t *binary_size);
+/* Optional b0 input: root words specialize constants, or a real GPU CBV
+ * supplies bounded reads. Zero fields preserve the original u0-only compiler. */
+struct ComputeRootData {
+   uint64_t address;
+   uint32_t bytes;
+   uint32_t constant_count;
+   uint32_t constants[16];
+};
+size_t compile_compute_kernel_with_root_data(const uint32_t *spirv, size_t spirv_words,
+                              uint32_t gpu_id, uint64_t chip_id, uint64_t output_address, uint32_t output_bytes,
+                              const struct ComputeRootData *root_data,
+                              uint64_t shader_address, uint64_t completion_address,
+                              const uint32_t groups[3], uint32_t *stream, size_t stream_capacity, void *binary,
+                              size_t binary_capacity, size_t *binary_size);
+
 size_t compile_compute_kernel(const uint32_t *spirv, size_t spirv_words, uint32_t gpu_id, uint64_t chip_id,
                               uint64_t output_address, uint32_t output_bytes,
                               uint64_t shader_address, uint64_t completion_address,

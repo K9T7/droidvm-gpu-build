@@ -771,6 +771,9 @@ HRESULT APIENTRY fill_table(D3D12DDI_HADAPTER handle, D3D12DDI_TABLE_TYPE type, 
       table.pfnCloseCommandList = runtime_close_list;
       table.pfnResetCommandList = runtime_reset_list;
 #ifdef DROIDVM_EXPERIMENTAL_COMPUTE
+      // The experimental graphics table validates texture handles under the
+      // device lock before dispatching to the color-aware callback.
+      table.pfnResourceCopy = record_resource_copy;
       table.pfnClearRenderTargetView = record_clear;
       table.pfnCopyTextureRegion = record_color_copy;
       table.pfnResourceCopy = record_resource_copy;
@@ -786,10 +789,15 @@ HRESULT APIENTRY fill_table(D3D12DDI_HADAPTER handle, D3D12DDI_TABLE_TYPE type, 
       table.pfnSetPipelineState = set_compute_pipeline;
       table.pfnSetComputeRootSignature = set_compute_root;
       table.pfnSetComputeRootUnorderedAccessView = set_compute_uav;
+      table.pfnSetComputeRoot32BitConstant = set_compute_constant;
+      table.pfnSetComputeRoot32BitConstants = set_compute_constants;
+      table.pfnSetComputeRootConstantBufferView = set_compute_cbv;
       table.pfnSetDescriptorHeaps = set_descriptor_heaps;
       table.pfnSetComputeRootDescriptorTable = set_compute_table;
       table.pfnClearRootArguments = clear_root_arguments;
       table.pfnDispatch = record_dispatch;
+#else
+      table.pfnResourceCopy = runtime_copy_buffer_resource;
 #endif
       return S_OK;
    }

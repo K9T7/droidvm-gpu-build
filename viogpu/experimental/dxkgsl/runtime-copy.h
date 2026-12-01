@@ -104,6 +104,8 @@ struct RecordedDispatch {
    uint32_t bytes;
    std::array<uint32_t, 3> groups;
    std::shared_ptr<const std::vector<uint32_t>> spirv;
+   Allocation *input = nullptr;
+   ComputeRootData root_data{};
 };
 
 struct RecordedClear {
@@ -154,6 +156,7 @@ struct RuntimeQueue {
    uint32_t dispatch_bytes = 0;
    std::array<uint32_t, 3> dispatch_groups{};
    std::shared_ptr<const std::vector<uint32_t>> dispatch_shader;
+   ComputeRootData dispatch_root_data{};
 #endif
 };
 
@@ -193,6 +196,10 @@ struct RuntimeList {
    uint64_t compute_output = 0;
    const void *buffer_descriptor_heap = nullptr;
    uint64_t compute_table = 0;
+   uint64_t compute_input = 0;
+   uint64_t compute_input_table = 0;
+   std::array<uint32_t, 16> compute_constants{};
+   uint32_t compute_constants_valid = 0;
    const void *graphics_root = nullptr;
    const Resource *render_target = nullptr;
    D3D12DDI_PRIMITIVE_TOPOLOGY topology = D3D12DDI_PRIMITIVE_TOPOLOGY_UNDEFINED;
@@ -348,42 +355,66 @@ inline HRESULT command_allocation(RuntimeQueue &queue)
    return queue.command ? S_OK : allocate(*queue.device, native_page, native_page, nullptr, &queue.command);
 }
 
-inline HRESULT submit_copies(RuntimeQueue &queue, const RecordedCopy *copies, size_t count)
-{
-   auto &device = *queue.device;
-   HRESULT status = command_allocation(queue);
-   if (FAILED(status))
-      return status;
-   void *map = nullptr;
-   status = lock_allocation(device, *queue.command, &map);
-   if (FAILED(status))
-      return status;
-   auto *indirect = static_cast<unsigned char *>(map);
-   for (size_t i = 0; i < count; ++i)
-      std::memcpy(indirect + i * sizeof(BufferCopyPacket), copies[i].commands.data(), sizeof(BufferCopyPacket));
-   status = unlock_allocation(device, *queue.command);
-   if (FAILED(status))
-      return status;
-   const Allocation *refs[] = {queue.command, copies[0].source, copies[0].destination};
-   return render_indirect(queue, refs, count * sizeof(BufferCopyPacket));
-}
+class CopyBatch {
+public:
+   explicit CopyBatch(RuntimeQueue &queue) : queue(queue) {}
 
-inline HRESULT execute_copies(RuntimeQueue &queue, const std::vector<RecordedCopy> &copies, size_t first, size_t count)
-{
-   constexpr size_t max_batch = native_page / sizeof(BufferCopyPacket);
-   while (first < count) {
-      size_t end = first + 1;
-      while (end < count && end - first < max_batch &&
-             copies[end].source == copies[first].source &&
-             copies[end].destination == copies[first].destination)
-         ++end;
-      const HRESULT status = submit_copies(queue, copies.data() + first, end - first);
+   HRESULT append(const std::vector<RecordedCopy> &copies)
+   {
+      for (const auto &copy : copies) {
+         if (count && (count == pending.size() || pending[0]->source != copy.source ||
+                       pending[0]->destination != copy.destination)) {
+            const HRESULT status = submit();
+            if (FAILED(status))
+               return status;
+         }
+         pending[count++] = &copy;
+      }
+      return S_OK;
+   }
+
+   HRESULT submit()
+   {
+      if (!count)
+         return S_OK;
+      auto &device = *queue.device;
+      HRESULT status = command_allocation(queue);
       if (FAILED(status))
          return status;
-      first = end;
+      void *map = nullptr;
+      status = lock_allocation(device, *queue.command, &map);
+      if (FAILED(status))
+         return status;
+      auto *indirect = static_cast<unsigned char *>(map);
+      for (size_t i = 0; i < count; ++i)
+         std::memcpy(indirect + i * sizeof(BufferCopyPacket), pending[i]->commands.data(),
+                     sizeof(BufferCopyPacket));
+      status = unlock_allocation(device, *queue.command);
+      if (FAILED(status))
+         return status;
+      const uint32_t bytes = static_cast<uint32_t>(count * sizeof(BufferCopyPacket));
+      const auto *source = pending[0]->source;
+      const auto *destination = pending[0]->destination;
+      if (source == destination) {
+         const RenderReference refs[] = {
+            {queue.command, VIOGPU_WDDM_REFERENCE_READ},
+            {source, VIOGPU_WDDM_REFERENCE_READ | VIOGPU_WDDM_REFERENCE_WRITE},
+         };
+         status = render_references<2>(queue, refs, bytes);
+      } else {
+         const Allocation *refs[] = {queue.command, source, destination};
+         status = render_indirect(queue, refs, bytes);
+      }
+      if (SUCCEEDED(status))
+         count = 0;
+      return status;
    }
-   return S_OK;
-}
+
+private:
+   RuntimeQueue &queue;
+   std::array<const RecordedCopy *, native_page / sizeof(BufferCopyPacket)> pending;
+   size_t count = 0;
+};
 
 #ifdef DROIDVM_EXPERIMENTAL_COMPUTE
 inline HRESULT execute_operations(RuntimeQueue &queue, const RuntimeList &list);
@@ -395,7 +426,9 @@ inline HRESULT execute(RuntimeQueue &queue, UINT count, const D3D12DDI_HCOMMANDL
    const std::lock_guard<std::mutex> lock(device.mutex);
    if (FAILED(device.submit_status))
       return device.submit_status;
-   if (count && !lists)
+   if (!count)
+      return S_OK;
+   if (!lists)
       return E_INVALIDARG;
    for (UINT i = 0; i < count; ++i) {
       const auto *list = static_cast<RuntimeList *>(lists[i].pDrvPrivate);
@@ -404,21 +437,29 @@ inline HRESULT execute(RuntimeQueue &queue, UINT count, const D3D12DDI_HCOMMANDL
       if (!list->recording->alive || list->generation != list->recording->generation)
          return DXGI_ERROR_INVALID_CALL;
    }
+   // Each CP_MEMCPY packet ends with CP_WAIT_MEM_WRITES. Across an Execute
+   // call, only copy-only queues combine lists with the same BO pair.
+   CopyBatch copies(queue);
+   const bool combine_lists = queue.flags == D3D12DDI_COMMAND_QUEUE_FLAG_COPY;
    for (UINT i = 0; i < count; ++i) {
       const auto &list = *static_cast<RuntimeList *>(lists[i].pDrvPrivate);
 #ifdef DROIDVM_EXPERIMENTAL_COMPUTE
       if (!list.operations.empty()) {
-         const HRESULT status = execute_operations(queue, list);
+         HRESULT status = copies.submit();
+         if (SUCCEEDED(status))
+            status = execute_operations(queue, list);
          if (FAILED(status))
             return device.submit_status = status;
          continue;
       }
 #endif
-      const HRESULT status = execute_copies(queue, list.copies, 0, list.copies.size());
+      HRESULT status = copies.append(list.copies);
+      if (SUCCEEDED(status) && !combine_lists)
+         status = copies.submit();
       if (FAILED(status))
          return device.submit_status = status;
    }
-   return S_OK;
+   return device.submit_status = copies.submit();
 }
 
 inline void APIENTRY runtime_execute(D3D12DDI_HCOMMANDQUEUE handle, UINT count,
@@ -464,6 +505,50 @@ inline void list_error(RuntimeList &list, HRESULT status)
    list.device->report_list_error(list.runtime, status);
 }
 
+// The device lock pins both live resource slots while their allocation and
+// logical spans are captured for the command list.
+inline bool copy_ranges_overlap(uint64_t source, uint64_t destination, uint64_t bytes)
+{
+   if (!bytes)
+      return false;
+   // Compare distances instead of adding bytes to either endpoint. This
+   // remains defined when a malformed UMD address is close to UINT64_MAX.
+   return source < destination ? destination - source < bytes : source - destination < bytes;
+}
+
+inline HRESULT append_buffer_copy(RuntimeList &list, const Resource *to, uint64_t to_offset,
+                                  const Resource *from, uint64_t from_offset, uint64_t bytes,
+                                  bool require_distinct_resources = false)
+{
+   if (list.closed || !from || !to || (require_distinct_resources && from == to) || from->pitch || to->pitch ||
+       !from->heap || !to->heap || !from->heap->allocation || !to->heap->allocation ||
+       to_offset > to->bytes || from_offset > from->bytes ||
+       bytes > to->bytes - to_offset || bytes > from->bytes - from_offset)
+      return E_INVALIDARG;
+
+   RecordedCopy copy{from->heap->allocation, to->heap->allocation, {}};
+   if (from->offset > UINT64_MAX - copy.source->address || to->offset > UINT64_MAX - copy.destination->address)
+      return E_INVALIDARG;
+   const uint64_t source_base = copy.source->address + from->offset;
+   const uint64_t destination_base = copy.destination->address + to->offset;
+   if (from_offset > UINT64_MAX - source_base || to_offset > UINT64_MAX - destination_base)
+      return E_INVALIDARG;
+   const uint64_t source_address = source_base + from_offset;
+   const uint64_t destination_address = destination_base + to_offset;
+   if (copy.source == copy.destination && copy_ranges_overlap(source_address, destination_address, bytes))
+      return E_INVALIDARG;
+   if (!encode_buffer_copy({source_base, from->bytes, from_offset},
+                           {destination_base, to->bytes, to_offset},
+                           bytes, copy.commands))
+      return E_INVALIDARG;
+   try {
+      list.copies.push_back(copy);
+   } catch (const std::bad_alloc &) {
+      return E_OUTOFMEMORY;
+   }
+   return S_OK;
+}
+
 inline void APIENTRY runtime_record_copy(D3D12DDI_HCOMMANDLIST handle,
                                          D3D12DDIARG_BUFFER_PLACEMENT destination,
                                          D3D12DDIARG_BUFFER_PLACEMENT source, UINT64 bytes)
@@ -473,22 +558,30 @@ inline void APIENTRY runtime_record_copy(D3D12DDI_HCOMMANDLIST handle,
       return;
    const auto &src = source.BaseAddress.UMD;
    const auto &dst = destination.BaseAddress.UMD;
-   HRESULT status = E_INVALIDARG;
+   HRESULT status;
    {
       const std::lock_guard<std::mutex> lock(list->device->mutex);
       const auto *from = find_resource(*list->device, src.hResource.pDrvPrivate);
       const auto *to = find_resource(*list->device, dst.hResource.pDrvPrivate);
-      if (!list->closed && from && to && !from->pitch && !to->pitch &&
-          from->heap->allocation != to->heap->allocation) {
-         RecordedCopy copy{from->heap->allocation, to->heap->allocation, {}};
-         if (encode_buffer_copy({copy.source->address + from->offset, from->bytes, src.Offset},
-                                {copy.destination->address + to->offset, to->bytes, dst.Offset}, bytes, copy.commands)) {
-            try {
-               list->copies.push_back(copy);
-               status = S_OK;
-            } catch (const std::bad_alloc &) { status = E_OUTOFMEMORY; }
-         }
-      }
+      status = append_buffer_copy(*list, to, dst.Offset, from, src.Offset, bytes);
+   }
+   if (FAILED(status))
+      list_error(*list, status);
+}
+
+inline void APIENTRY runtime_copy_buffer_resource(D3D12DDI_HCOMMANDLIST handle, D3D12DDI_HRESOURCE destination,
+                                                  D3D12DDI_HRESOURCE source)
+{
+   auto *list = static_cast<RuntimeList *>(handle.pDrvPrivate);
+   if (!list || FAILED(list->status))
+      return;
+   HRESULT status = E_INVALIDARG;
+   {
+      const std::lock_guard<std::mutex> lock(list->device->mutex);
+      const auto *from = find_resource(*list->device, source.pDrvPrivate);
+      const auto *to = find_resource(*list->device, destination.pDrvPrivate);
+      if (from && to && from->bytes == to->bytes)
+         status = append_buffer_copy(*list, to, 0, from, 0, from->bytes, true);
    }
    if (FAILED(status))
       list_error(*list, status);

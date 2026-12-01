@@ -61,9 +61,10 @@ try:
         receipt["outputs"][file.name] = hashlib.sha256(file.read_bytes()).hexdigest()
     receipt["status"] = "built"
 finally:
-    files = [*here.glob("*.h"), *here.glob("*.cpp"), *here.glob("*.inc"), *here.glob("*.py"),
+    files = [*here.glob("*.c"), *here.glob("*.h"), *here.glob("*.cpp"), *here.glob("*.inc"), *here.glob("*.py"),
              *transport, *objects, *libraries, sdk / "wdkum/d3d12umddi.h",
-             baseline / "shader-probe-dxbc-tokens.h", baseline / "graphics-probe-dxbc-tokens.h"]
+             baseline / "shader-probe-dxbc-tokens.h", baseline / "graphics-probe-dxbc-tokens.h",
+             baseline / "root-data-shader-tokens.h"]
     receipt["input_sha256"] = {str(p): hashlib.sha256(p.read_bytes()).hexdigest() for p in files}
     (out / "build.json").write_text(json.dumps(receipt, indent=2) + "\n")
 print(json.dumps(receipt["outputs"], indent=2))
