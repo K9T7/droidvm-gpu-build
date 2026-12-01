@@ -166,22 +166,37 @@ inline void APIENTRY record_resource_copy(D3D12DDI_HCOMMANDLIST handle, D3D12DDI
                                           D3D12DDI_HRESOURCE src)
 {
    auto *list = static_cast<RuntimeList *>(handle.pDrvPrivate);
-   const auto *from = static_cast<const Resource *>(src.pDrvPrivate);
-   const auto *to = static_cast<const Resource *>(dst.pDrvPrivate);
    if (!list || FAILED(list->status))
       return;
-   if (!from || !to || from->bytes != to->bytes || from->pitch != to->pitch ||
-       (from->pitch && (from->width != to->width || from->height != to->height))) {
-      list_error(*list, E_INVALIDARG);
+   bool buffer = false;
+   HRESULT status = S_OK;
+   {
+      // Resource handles are opaque UMD slots. Validate them against this
+      // device while holding the same lock used by resource destruction before
+      // reading any fields or entering the texture recording path.
+      const std::lock_guard<std::mutex> lock(list->device->mutex);
+      const auto *from = find_resource(*list->device, src.pDrvPrivate);
+      const auto *to = find_resource(*list->device, dst.pDrvPrivate);
+      if (!from || !to || from->bytes != to->bytes || from->pitch != to->pitch ||
+          (from->pitch && (from->width != to->width || from->height != to->height))) {
+         status = E_INVALIDARG;
+      } else if (!from->pitch) {
+         buffer = true;
+      } else {
+         const D3D12DDIARG_BUFFER_PLACEMENT from_base{{{src, 0}}}, to_base{{{dst, 0}}};
+         const D3D12DDIARG_PLACED_RESOURCE image{D3D12DDI_RL_SELECT_SUBRESOURCE, nullptr};
+         record_color_copy(handle, &to_base, image, 0, 0, 0, &from_base, image, nullptr);
+         return;
+      }
+   }
+   if (FAILED(status)) {
+      list_error(*list, status);
       return;
    }
-   const D3D12DDIARG_BUFFER_PLACEMENT from_base{{{src, 0}}}, to_base{{{dst, 0}}};
-   if (!from->pitch) {
-      runtime_record_copy(handle, to_base, from_base, from->bytes);
+   if (buffer) {
+      runtime_copy_buffer_resource(handle, dst, src);
       return;
    }
-   const D3D12DDIARG_PLACED_RESOURCE image{D3D12DDI_RL_SELECT_SUBRESOURCE, nullptr};
-   record_color_copy(handle, &to_base, image, 0, 0, 0, &from_base, image, nullptr);
 }
 
 inline void APIENTRY record_barriers(D3D12DDI_HCOMMANDLIST handle, UINT count,

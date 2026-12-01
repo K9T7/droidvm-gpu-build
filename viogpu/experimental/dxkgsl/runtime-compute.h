@@ -9,7 +9,14 @@
 
 namespace droidvm::adreno {
 
-struct RuntimeRoot { Device *device; bool compute; bool table = false; };
+enum class RootDataKind { none, constants, cbv, cbv_table };
+struct RuntimeRoot {
+   Device *device;
+   bool compute;
+   bool table = false;
+   RootDataKind data_kind = RootDataKind::none;
+   UINT constant_count = 0;
+};
 struct RuntimeShader {
    Device *device;
    const RuntimeRoot *root;
@@ -27,6 +34,16 @@ struct RuntimePipeline {
    DXGI_FORMAT color_format = DXGI_FORMAT_UNKNOWN;
 };
 
+inline bool root_table_range(const D3D12DDI_ROOT_PARAMETER &parameter, D3D12DDI_DESCRIPTOR_RANGE_TYPE type)
+{
+   if (parameter.ParameterType != D3D12DDI_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE ||
+       parameter.DescriptorTable.NumDescriptorRanges != 1 || !parameter.DescriptorTable.pDescriptorRanges)
+      return false;
+   const auto &range = parameter.DescriptorTable.pDescriptorRanges[0];
+   return range.RangeType == type && range.NumDescriptors == 1 && !range.BaseShaderRegister && !range.RegisterSpace &&
+      (!range.OffsetInDescriptorsFromTableStart || range.OffsetInDescriptorsFromTableStart == UINT32_MAX);
+}
+
 inline bool valid_compute_root(const D3D12DDIARG_CREATE_ROOT_SIGNATURE_0001 *request)
 {
    if (!request || request->NodeMask > 1 || !request->pRootSignature)
@@ -37,20 +54,25 @@ inline bool valid_compute_root(const D3D12DDIARG_CREATE_ROOT_SIGNATURE_0001 *req
    if (!desc.NumParameters)
       return !(static_cast<UINT>(desc.Flags) &
          ~static_cast<UINT>(D3D12DDI_ROOT_SIGNATURE_FLAG_ALLOW_INPUT_ASSEMBLER_INPUT_LAYOUT));
-   if (desc.Flags || desc.NumParameters != 1 || !desc.pRootParameters)
+   if (desc.Flags || desc.NumParameters > 2 || !desc.pRootParameters)
       return false;
-   const auto &parameter = *desc.pRootParameters;
-   if (parameter.ShaderVisibility != D3D12DDI_SHADER_VISIBILITY_ALL)
+   const auto &output = desc.pRootParameters[0];
+   if (output.ShaderVisibility != D3D12DDI_SHADER_VISIBILITY_ALL ||
+       !((output.ParameterType == D3D12DDI_ROOT_PARAMETER_TYPE_UAV &&
+          !output.Descriptor.ShaderRegister && !output.Descriptor.RegisterSpace) ||
+         root_table_range(output, D3D12DDI_DESCRIPTOR_RANGE_TYPE_UAV)))
       return false;
-   if (parameter.ParameterType == D3D12DDI_ROOT_PARAMETER_TYPE_UAV)
-      return !parameter.Descriptor.ShaderRegister && !parameter.Descriptor.RegisterSpace;
-   if (parameter.ParameterType != D3D12DDI_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE ||
-       parameter.DescriptorTable.NumDescriptorRanges != 1 || !parameter.DescriptorTable.pDescriptorRanges)
+   if (desc.NumParameters == 1)
+      return true;
+   const auto &input = desc.pRootParameters[1];
+   if (input.ShaderVisibility != D3D12DDI_SHADER_VISIBILITY_ALL)
       return false;
-   const auto &range = parameter.DescriptorTable.pDescriptorRanges[0];
-   return range.RangeType == D3D12DDI_DESCRIPTOR_RANGE_TYPE_UAV && range.NumDescriptors == 1 &&
-      !range.BaseShaderRegister && !range.RegisterSpace &&
-      (!range.OffsetInDescriptorsFromTableStart || range.OffsetInDescriptorsFromTableStart == UINT32_MAX);
+   if (input.ParameterType == D3D12DDI_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS)
+      return !input.Constants.ShaderRegister && !input.Constants.RegisterSpace &&
+         input.Constants.Num32BitValues && input.Constants.Num32BitValues <= 16;
+   return (input.ParameterType == D3D12DDI_ROOT_PARAMETER_TYPE_CBV &&
+           !input.Descriptor.ShaderRegister && !input.Descriptor.RegisterSpace) ||
+      root_table_range(input, D3D12DDI_DESCRIPTOR_RANGE_TYPE_CBV);
 }
 
 inline SIZE_T APIENTRY compute_root_size(D3D12DDI_HDEVICE handle,
@@ -64,10 +86,21 @@ inline HRESULT APIENTRY create_compute_root(D3D12DDI_HDEVICE handle,
 {
    if (!root.pDrvPrivate || !compute_root_size(handle, request))
       return E_INVALIDARG;
-   new (root.pDrvPrivate) RuntimeRoot{
-      static_cast<Device *>(handle.pDrvPrivate), request->pRootSignature->NumParameters == 1,
-      request->pRootSignature->NumParameters == 1 && request->pRootSignature->pRootParameters[0].ParameterType ==
+   const auto &signature = *request->pRootSignature;
+   auto *created = new (root.pDrvPrivate) RuntimeRoot{
+      static_cast<Device *>(handle.pDrvPrivate), signature.NumParameters != 0,
+      signature.NumParameters && signature.pRootParameters[0].ParameterType ==
          D3D12DDI_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE};
+   if (signature.NumParameters == 2) {
+      const auto &input = signature.pRootParameters[1];
+      if (input.ParameterType == D3D12DDI_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS) {
+         created->data_kind = RootDataKind::constants;
+         created->constant_count = input.Constants.Num32BitValues;
+      } else {
+         created->data_kind = input.ParameterType == D3D12DDI_ROOT_PARAMETER_TYPE_CBV ?
+            RootDataKind::cbv : RootDataKind::cbv_table;
+      }
+   }
    return S_OK;
 }
 
@@ -151,8 +184,12 @@ inline void APIENTRY set_compute_root(D3D12DDI_HCOMMANDLIST handle, D3D12DDI_HRO
 {
    auto *list = static_cast<RuntimeList *>(handle.pDrvPrivate);
    const auto *root = static_cast<const RuntimeRoot *>(root_handle.pDrvPrivate);
-   if (!list)
+   if (!list || FAILED(list->status))
       return;
+   if (list->closed) {
+      list_error(*list, E_INVALIDARG);
+      return;
+   }
    if (root && (root->device != list->device || !root->compute)) {
       list_error(*list, E_INVALIDARG);
       return;
@@ -160,14 +197,22 @@ inline void APIENTRY set_compute_root(D3D12DDI_HCOMMANDLIST handle, D3D12DDI_HRO
    list->compute_root = root;
    list->compute_output = 0;
    list->compute_table = 0;
+   list->compute_input = 0;
+   list->compute_input_table = 0;
+   list->compute_constants = {};
+   list->compute_constants_valid = 0;
 }
 
 inline void APIENTRY set_compute_pipeline(D3D12DDI_HCOMMANDLIST handle, D3D12DDI_HPIPELINESTATE pipeline_handle)
 {
    auto *list = static_cast<RuntimeList *>(handle.pDrvPrivate);
    const auto *pipeline = static_cast<const RuntimePipeline *>(pipeline_handle.pDrvPrivate);
-   if (!list)
+   if (!list || FAILED(list->status))
       return;
+   if (list->closed) {
+      list_error(*list, E_INVALIDARG);
+      return;
+   }
    if (pipeline && pipeline->device != list->device) {
       list_error(*list, E_INVALIDARG);
       return;
@@ -178,8 +223,12 @@ inline void APIENTRY set_compute_pipeline(D3D12DDI_HCOMMANDLIST handle, D3D12DDI
 inline void APIENTRY set_compute_uav(D3D12DDI_HCOMMANDLIST handle, UINT index, D3D12DDI_GPU_VIRTUAL_ADDRESS address)
 {
    auto *list = static_cast<RuntimeList *>(handle.pDrvPrivate);
-   if (!list)
+   if (!list || FAILED(list->status))
       return;
+   if (list->closed) {
+      list_error(*list, E_INVALIDARG);
+      return;
+   }
    const auto *root = static_cast<const RuntimeRoot *>(list->compute_root);
    if (!root || root->table || index || (address & 3)) {
       list_error(*list, E_INVALIDARG);
@@ -200,8 +249,10 @@ inline void APIENTRY set_descriptor_heaps(D3D12DDI_HCOMMANDLIST handle, UINT cou
       const auto *heap = valid && count ? find_buffer_descriptor_heap(*list->device, heaps[0].pDrvPrivate) : nullptr;
       valid = valid && (!count || (heap && (heap->flags & D3D12DDI_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE)));
       if (valid) {
-         if (list->buffer_descriptor_heap != heap)
+         if (list->buffer_descriptor_heap != heap) {
             list->compute_table = 0;
+            list->compute_input_table = 0;
+         }
          list->buffer_descriptor_heap = heap;
       }
    }
@@ -216,16 +267,104 @@ inline void APIENTRY set_compute_table(D3D12DDI_HCOMMANDLIST handle, UINT index,
    if (!list || FAILED(list->status))
       return;
    const auto *root = static_cast<const RuntimeRoot *>(list->compute_root);
-   bool valid = !list->closed && root && root->table && !index;
+   bool valid = !list->closed && root &&
+      ((!index && root->table) || (index == 1 && root->data_kind == RootDataKind::cbv_table));
    {
       const std::lock_guard<std::mutex> lock(list->device->mutex);
       auto *heap = find_buffer_descriptor_heap(*list->device, list->buffer_descriptor_heap);
       valid = valid && heap && gpu_buffer_descriptor(*heap, descriptor.ptr);
-      if (valid)
-         list->compute_table = descriptor.ptr;
+      if (valid) {
+         if (!index)
+            list->compute_table = descriptor.ptr;
+         else
+            list->compute_input_table = descriptor.ptr;
+      }
    }
    if (!valid)
       list_error(*list, E_INVALIDARG);
+}
+
+inline void APIENTRY set_compute_constants(D3D12DDI_HCOMMANDLIST handle, UINT index,
+   UINT count, const void *values, UINT offset)
+{
+   auto *list = static_cast<RuntimeList *>(handle.pDrvPrivate);
+   if (!list || FAILED(list->status))
+      return;
+   const auto *root = static_cast<const RuntimeRoot *>(list->compute_root);
+   if (list->closed || !root || root->data_kind != RootDataKind::constants || index != 1 ||
+       offset > root->constant_count || count > root->constant_count - offset || (count && !values)) {
+      list_error(*list, E_INVALIDARG);
+      return;
+   }
+   if (count) {
+      std::memcpy(list->compute_constants.data() + offset, values, count * sizeof(uint32_t));
+      list->compute_constants_valid |= ((1u << count) - 1) << offset;
+   }
+}
+
+inline void APIENTRY set_compute_constant(D3D12DDI_HCOMMANDLIST handle, UINT index, UINT value, UINT offset)
+{
+   set_compute_constants(handle, index, 1, &value, offset);
+}
+
+inline void APIENTRY set_compute_cbv(D3D12DDI_HCOMMANDLIST handle, UINT index,
+   D3D12DDI_GPU_VIRTUAL_ADDRESS address)
+{
+   auto *list = static_cast<RuntimeList *>(handle.pDrvPrivate);
+   if (!list || FAILED(list->status))
+      return;
+   const auto *root = static_cast<const RuntimeRoot *>(list->compute_root);
+   if (list->closed || !root || root->data_kind != RootDataKind::cbv || index != 1 || !address || address % 256) {
+      list_error(*list, E_INVALIDARG);
+      return;
+   }
+   list->compute_input = address;
+}
+
+inline bool compute_root_data(Device &device, const RuntimeRoot &root, const RuntimeList &list,
+                              ComputeRootData &data, Allocation *&input)
+{
+   input = nullptr;
+   if (root.data_kind == RootDataKind::none)
+      return true;
+   if (root.data_kind == RootDataKind::constants) {
+      const uint32_t mask = (1u << root.constant_count) - 1;
+      if ((list.compute_constants_valid & mask) != mask)
+         return false;
+      data.constant_count = root.constant_count;
+      std::copy_n(list.compute_constants.data(), root.constant_count, data.constants);
+      return true;
+   }
+   BufferDescriptor view{};
+   if (root.data_kind == RootDataKind::cbv_table) {
+      auto *heap = find_buffer_descriptor_heap(device, list.buffer_descriptor_heap);
+      const auto *descriptor = heap ? gpu_buffer_descriptor(*heap, list.compute_input_table) : nullptr;
+      if (!descriptor || descriptor->kind != BufferDescriptorKind::cbv)
+         return false;
+      view = *descriptor;
+   } else {
+      if (!list.compute_input)
+         return false;
+      for (auto *resource = device.resources; resource; resource = resource->next) {
+         if (!resource->heap || !resource->heap->allocation || resource->pitch)
+            continue;
+         const uint64_t base = resource->heap->allocation->address + resource->offset;
+         if (list.compute_input >= base && list.compute_input - base < resource->bytes) {
+            const uint64_t offset = list.compute_input - base;
+            view = buffer_view(BufferDescriptorKind::cbv, *resource, offset,
+                               std::min<uint64_t>(resource->bytes - offset, 65536));
+            if (live_buffer_descriptor(device, view))
+               break;
+         }
+      }
+   }
+   if (!live_buffer_descriptor(device, view))
+      return false;
+   const auto owner = view.storage.lock();
+   input = owner->allocation;
+   data.address = view.address;
+   data.bytes = static_cast<uint32_t>(view.bytes);
+   return true;
 }
 
 inline void APIENTRY clear_root_arguments(D3D12DDI_HCOMMANDLIST handle)
@@ -239,6 +378,10 @@ inline void APIENTRY clear_root_arguments(D3D12DDI_HCOMMANDLIST handle)
    }
    list->compute_output = 0;
    list->compute_table = 0;
+   list->compute_input = 0;
+   list->compute_input_table = 0;
+   list->compute_constants = {};
+   list->compute_constants_valid = 0;
 }
 
 inline void APIENTRY record_dispatch(D3D12DDI_HCOMMANDLIST handle, UINT x, UINT y, UINT z)
@@ -270,6 +413,10 @@ inline void APIENTRY record_dispatch(D3D12DDI_HCOMMANDLIST handle, UINT x, UINT 
             descriptor_bytes = view->bytes;
          }
       }
+      ComputeRootData root_data{};
+      Allocation *input = nullptr;
+      if (!compute_root_data(device, *pipeline->root, *list, root_data, input))
+         address = 0;
       auto after = device.allocations.upper_bound(address);
       if (after != device.allocations.begin()) {
          auto &allocation = std::prev(after)->second;
@@ -278,7 +425,7 @@ inline void APIENTRY record_dispatch(D3D12DDI_HCOMMANDLIST handle, UINT x, UINT 
             try {
                const auto bytes = static_cast<uint32_t>(std::min(allocation.uav_bytes - offset, descriptor_bytes));
                list->operations.emplace_back(RecordedDispatch{
-                  list->copies.size(), &allocation, address, bytes, {x, y, z}, pipeline->spirv});
+                  list->copies.size(), &allocation, address, bytes, {x, y, z}, pipeline->spirv, input, root_data});
                status = S_OK;
             } catch (const std::bad_alloc &) {
                status = E_OUTOFMEMORY;
@@ -312,11 +459,12 @@ inline HRESULT submit_dispatch(RuntimeQueue &queue, const RecordedDispatch &disp
       return status;
 
    if (queue.dispatch_shader != dispatch.spirv || queue.dispatch_address != dispatch.address ||
-       queue.dispatch_bytes != dispatch.bytes || queue.dispatch_groups != dispatch.groups) {
+       queue.dispatch_bytes != dispatch.bytes || queue.dispatch_groups != dispatch.groups ||
+       std::memcmp(&queue.dispatch_root_data, &dispatch.root_data, sizeof(dispatch.root_data))) {
       uint8_t binary[native_page];
       size_t binary_size;
-      const size_t words = compile_compute_kernel(dispatch.spirv->data(), dispatch.spirv->size(),
-         device.gpu_id, device.chip_id, dispatch.address, dispatch.bytes,
+      const size_t words = compile_compute_kernel_with_root_data(dispatch.spirv->data(), dispatch.spirv->size(),
+         device.gpu_id, device.chip_id, dispatch.address, dispatch.bytes, &dispatch.root_data,
          queue.compute_program->address, queue.compute_completion->address, dispatch.groups.data(),
          queue.dispatch_commands.data(), queue.dispatch_commands.size(), binary, sizeof(binary), &binary_size);
       if (!words)
@@ -329,6 +477,7 @@ inline HRESULT submit_dispatch(RuntimeQueue &queue, const RecordedDispatch &disp
       queue.dispatch_address = dispatch.address;
       queue.dispatch_bytes = dispatch.bytes;
       queue.dispatch_groups = dispatch.groups;
+      queue.dispatch_root_data = dispatch.root_data;
    }
    const auto command_bytes = static_cast<uint32_t>(queue.dispatch_words * sizeof(uint32_t));
    status = upload_compute_bytes(device, *queue.command, queue.dispatch_commands.data(), command_bytes);
@@ -337,6 +486,20 @@ inline HRESULT submit_dispatch(RuntimeQueue &queue, const RecordedDispatch &disp
       status = upload_compute_bytes(device, *queue.compute_completion, &zero, sizeof(zero));
    if (FAILED(status))
       return status;
+   if (dispatch.input && dispatch.input != dispatch.output) {
+      const RenderReference refs[]{
+         {queue.command, VIOGPU_WDDM_REFERENCE_READ}, {queue.compute_program, VIOGPU_WDDM_REFERENCE_READ},
+         {dispatch.output, VIOGPU_WDDM_REFERENCE_WRITE}, {queue.compute_completion, VIOGPU_WDDM_REFERENCE_WRITE},
+         {dispatch.input, VIOGPU_WDDM_REFERENCE_READ}};
+      return render_references<5>(queue, refs, command_bytes);
+   }
+   if (dispatch.input) {
+      const RenderReference refs[]{
+         {queue.command, VIOGPU_WDDM_REFERENCE_READ}, {queue.compute_program, VIOGPU_WDDM_REFERENCE_READ},
+         {dispatch.output, VIOGPU_WDDM_REFERENCE_READ | VIOGPU_WDDM_REFERENCE_WRITE},
+         {queue.compute_completion, VIOGPU_WDDM_REFERENCE_WRITE}};
+      return render_references<4>(queue, refs, command_bytes);
+   }
    const Allocation *refs[] = {queue.command, queue.compute_program, dispatch.output, queue.compute_completion};
    return render_indirect(queue, refs, command_bytes);
 }

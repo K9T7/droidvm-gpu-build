@@ -14,6 +14,7 @@ parser = argparse.ArgumentParser(description=__doc__)
 parser.add_argument("--wdk-header", type=Path, required=True)
 parser.add_argument("--output", type=Path, required=True)
 parser.add_argument("--compiler", default="clang++")
+parser.add_argument("--root-data", action="store_true")
 args = parser.parse_args()
 out = args.output.resolve()
 out.mkdir(parents=True, exist_ok=False)
@@ -46,6 +47,7 @@ model = r'''
 #include <atomic>
 #include <cstdint>
 #include <cstdio>
+#include <cstring>
 #include <map>
 #include <memory>
 #include <mutex>
@@ -98,6 +100,8 @@ for name in ("D3D12DDI_CPU_DESCRIPTOR_HANDLE", "D3D12DDI_GPU_DESCRIPTOR_HANDLE",
 copy = (here / "runtime-copy.h").read_text()
 memory = (here / "runtime-memory.h").read_text()
 compute = (here / "runtime-compute.h").read_text()
+packet = (here / "adreno-compute-packet.h").read_text()
+model += packet[packet.index("struct ComputeRootData {"):packet.index("};", packet.index("struct ComputeRootData {")) + 2] + "\n"
 model += "namespace droidvm::adreno {\n"
 model += memory[memory.index("struct Allocation {"):memory.index("struct RenderTargetHeap;")]
 model += r'''
@@ -116,9 +120,9 @@ model += function(copy, "supported_color_format") + "}\n"
 model += without_includes((here / "runtime-rtv-descriptors.h").read_text())
 model += without_includes((here / "runtime-buffer-descriptors.h").read_text())
 model += "namespace droidvm::adreno {\n"
-model += compute[compute.index("struct RuntimeRoot"):compute.index("struct RuntimeShader")]
+model += compute[compute.index("enum class RootDataKind"):compute.index("struct RuntimeShader")]
 model += "struct GraphicsShader; struct GraphicsRasterState {};\n"
-model += compute[compute.index("struct RuntimePipeline"):compute.index("inline bool valid_compute_root")]
+model += compute[compute.index("struct RuntimePipeline"):compute.index("inline bool root_table_range")]
 model += copy[copy.index("struct RecordedDispatch"):copy.index("struct RecordedClear")]
 model += r'''
 struct AllocatorRecording;
@@ -128,19 +132,22 @@ struct RuntimeList {
  std::vector<int>copies; std::vector<std::variant<RecordedDispatch,int>>operations;
  const void*compute_root=nullptr; const void*pipeline=nullptr;
  uint64_t compute_output=0; const void*buffer_descriptor_heap=nullptr; uint64_t compute_table=0;
+ uint64_t compute_input=0,compute_input_table=0; std::array<uint32_t,16>compute_constants{}; uint32_t compute_constants_valid=0;
  HRESULT status=S_OK; bool closed=false;
 };
 '''
 model += function(copy, "list_error")
-for name in ("valid_compute_root", "compute_root_size", "create_compute_root", "set_compute_root",
+for name in ("root_table_range", "valid_compute_root", "compute_root_size", "create_compute_root", "set_compute_root",
              "set_compute_pipeline", "set_compute_uav", "set_descriptor_heaps", "set_compute_table",
+             "set_compute_constants", "set_compute_constant", "set_compute_cbv", "compute_root_data",
              "clear_root_arguments", "record_dispatch"):
     model += function(compute, name)
 model += "}\n"
 (out / "host-buffer-descriptors.inc").write_text(model)
+test_source = here / ("root-data-contract-test.cpp" if args.root_data else "buffer-descriptor-contract-test.cpp")
 command = [args.compiler, "-std=c++17", "-O1", "-Wall", "-Wextra", "-Werror",
            "-Wno-missing-field-initializers", "-fsanitize=address,undefined", "-fno-omit-frame-pointer",
-           "-I", str(out), str(here / "buffer-descriptor-contract-test.cpp"), "-o", str(out / "descriptor-host")]
+           "-I", str(out), str(test_source), "-o", str(out / "descriptor-host")]
 commands = [command]
 def run(name, command):
     result = subprocess.run(command, capture_output=True, text=True,
@@ -153,7 +160,7 @@ def run(name, command):
 run("build", command)
 run("run", [str(out / "descriptor-host")])
 negative_controls = {}
-for name, original, replacement, oracle in (
+controls = (
     ("dropped-descriptor-bounds", "descriptor_bytes = view->bytes;", "descriptor_bytes = UINT64_MAX;",
      "native dispatch snapshots descriptor bounds rather than buffer remainder"),
     ("shader-visible-source", "if (source && (heap->flags & D3D12DDI_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE))",
@@ -161,14 +168,23 @@ for name, original, replacement, oracle in (
      "shader-visible copy source rejected"),
     ("reused-gpu-token", "compare_exchange_weak(base, base + span)", "compare_exchange_weak(base, base)",
      "recreated heap gets fresh GPU token"),
-):
+)
+if args.root_data:
+    controls = (
+       ("lost-root-snapshot", "std::copy_n(list.compute_constants.data(), root.constant_count, data.constants);",
+        "std::fill_n(data.constants, root.constant_count, 0);",
+        "partial single and multiple updates compose exact root words"),
+       ("lost-cbv-bound", "data.bytes = static_cast<uint32_t>(view.bytes);", "data.bytes = 65536;",
+        "CBV table records bounded descriptor and read allocation"),
+    )
+for name, original, replacement, oracle in controls:
     if model.count(original) != 1:
         raise ValueError("mutation no longer matches exact source: " + name)
     directory = out / name
     directory.mkdir()
     (directory / "host-buffer-descriptors.inc").write_text(model.replace(original, replacement))
     negative_command = [args.compiler, *command[1:command.index("-I")], "-I", str(directory),
-                        str(here / "buffer-descriptor-contract-test.cpp"), "-o", str(directory / "control")]
+                        str(test_source), "-o", str(directory / "control")]
     commands.append(negative_command)
     run(name + "-build", negative_command)
     result = subprocess.run([str(directory / "control")], capture_output=True, text=True,
@@ -184,6 +200,6 @@ receipt = {"boundary": "Linux ASan/UBSan exact descriptor and root-recording bod
            "inputs": {str(p): hashlib.sha256(p.read_bytes()).hexdigest() for p in
                [here / "runtime-copy.h", here / "runtime-memory.h", here / "runtime-compute.h",
                 here / "runtime-rtv-descriptors.h", here / "runtime-buffer-descriptors.h",
-                here / "buffer-descriptor-contract-test.cpp", Path(__file__).resolve(), args.wdk_header]}}
+                test_source, Path(__file__).resolve(), args.wdk_header]}}
 (out / "receipt.json").write_text(json.dumps(receipt, indent=2) + "\n")
 print(receipt["result"])

@@ -87,14 +87,17 @@ def main() -> int:
             ("copy-probe", [str(HERE / "runtime-queue-probe.cpp"), *sources], "DxKgslRuntimeQueue1201.exe"),
             ("rtv-contract", [str(HERE / "rtv-descriptor-contract-test.cpp")], "DxKgslRtvContract1201.exe"),
             ("buffer-descriptor-contract", [str(HERE / "buffer-descriptor-contract-test.cpp")], "DxKgslBufferDescriptorContract1201.exe"),
+            ("root-data-contract", [str(HERE / "root-data-contract-test.cpp")], "DxKgslRootDataContract1201.exe"),
             ("heap-contract", [str(HERE / "heap-contract-test.cpp"), *sources], "DxKgslHeapContract1201.exe"),
             ("alias-contract", [str(HERE / "alias-contract-test.cpp"), *sources], "DxKgslAliasContract1201.exe"),
+            ("copy-batch-contract", [str(HERE / "copy-batch-contract-test.cpp"), *sources],
+             "DxKgslCopyBatchContract1201.exe"),
         ]
         readobj = compiler.parent / "llvm-readobj"
         for name, inputs, filename in targets:
             output = out / filename
-            strict = ["-Werror"] if name in ("rtv-contract", "buffer-descriptor-contract") else []
-            if name == "buffer-descriptor-contract":
+            strict = ["-Werror"] if name in ("rtv-contract", "buffer-descriptor-contract", "root-data-contract") else []
+            if name in ("buffer-descriptor-contract", "root-data-contract"):
                 strict += ["-Wno-missing-field-initializers", "-DDROIDVM_EXPERIMENTAL_COMPUTE"]
             run(name, [*flags, *strict, *inputs, "-static", "-o", str(output)])
             pe = run(name + "-pe", [str(readobj), "--file-headers", "--coff-imports", "--coff-exports", str(output)])

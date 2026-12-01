@@ -10,6 +10,7 @@ bool buffer_alias_and_read(Runtime &runtime, D3D12DDI_HDEVICE device,
    constexpr UINT capture_offset = 2 * alignment, logical_bytes = 4096;
    constexpr UINT source_offsets[]{128, 2048}, destination_offsets[]{256, 2304}, lengths[]{1024, 512};
    constexpr uint32_t guard = 0x6dcaf035;
+   const bool shared = runtime.shared_alias_copy;
    const auto pattern = [](UINT index) { return 0x195ab307u ^ (index * 0x9e3779b9u); };
    if (!core.pfnCheckResourceVirtualAddress || !core.pfnCheckExistingResourceAllocationInfo ||
        !core.pfnCheckSubresourceInfo || !core.pfnCheckResourceAllocationHandle)
@@ -82,6 +83,21 @@ bool buffer_alias_and_read(Runtime &runtime, D3D12DDI_HDEVICE device,
                   i, nested, static_cast<unsigned long>(result), static_cast<unsigned long long>(address),
                   runtime.allocated, runtime.resources.size(), pass);
    }
+   Storage prefix;
+   bool prefix_created = false;
+   if (pass && shared) {
+      auto child = buffer;
+      child.Width = logical_bytes;
+      child.InitialResourceState = D3D12DDI_RESOURCE_STATE_COPY_DEST;
+      child.ReuseBufferGPUVA.BaseAddress.UMD = {{parents[0].data()}, 0};
+      const auto prefix_sizes = core.pfnCalcPrivateHeapAndResourceSizes(device, nullptr, &child);
+      prefix = storage(prefix_sizes.Resource);
+      prefix_created = !prefix_sizes.Heap && !prefix.empty() &&
+         core.pfnCreateHeapAndResource(device, nullptr, {}, {&prefix}, &child, nullptr, {prefix.data()}) == S_OK;
+      pass = prefix_created && commands.pfnResourceCopy &&
+         core.pfnCheckResourceAllocationHandle(device, {prefix.data()}) == allocations[0] &&
+         core.pfnCheckResourceVirtualAddress(device, {prefix.data()}) == addresses[0];
+   }
 
    bool parents_retired = false;
    if (pass) {
@@ -130,23 +146,38 @@ bool buffer_alias_and_read(Runtime &runtime, D3D12DDI_HDEVICE device,
    list.QueueFlags = queue_request.QueueFlags;
    list.hDrvCommandAllocator = allocator.hDrvCommandAllocator;
    list.hRTCommandList = {&runtime};
-   auto list_slot = storage(core.pfnCalcPrivateCommandListSize(device, &list));
-   list.hDrvCommandList = {list_slot.data()};
-   const bool list_created = allocator_created && !list_slot.empty() &&
-      core.pfnCreateCommandList(device, &list) == S_OK;
+   const UINT list_count = runtime.split_alias_copies ? 2 : 1;
+   const UINT copies_per_list = 2 / list_count;
+   const auto list_bytes = core.pfnCalcPrivateCommandListSize(device, &list);
+   Storage list_slots[2];
+   D3D12DDI_HCOMMANDLIST lists[2]{};
+   UINT created_lists = 0;
+   while (allocator_created && created_lists < list_count) {
+      const UINT index = created_lists;
+      list_slots[index] = storage(list_bytes);
+      list.hDrvCommandList = {list_slots[index].data()};
+      if (list_slots[index].empty() || core.pfnCreateCommandList(device, &list) != S_OK)
+         break;
+      lists[created_lists++] = list.hDrvCommandList;
+      if (shared) {
+         commands.pfnResourceCopy(list.hDrvCommandList, {prefix.data()}, {aliases[1].data()});
+      } else {
+         for (UINT i = index * copies_per_list; i < (index + 1) * copies_per_list; ++i) {
+            const D3D12DDIARG_BUFFER_PLACEMENT from{{{{aliases[1].data()}, source_offsets[i]}}};
+            const D3D12DDIARG_BUFFER_PLACEMENT to{{{{aliases[3].data()}, destination_offsets[i]}}};
+            commands.pfnCopyBufferRegion(list.hDrvCommandList, to, from, lengths[i]);
+         }
+      }
+      commands.pfnCloseCommandList(list.hDrvCommandList);
+   }
+   const bool list_created = created_lists == list_count;
    bool copied = false, exact = false;
    UINT mismatch_count = 0;
    if (list_created) {
-      for (UINT i = 0; i < 2; ++i) {
-         const D3D12DDIARG_BUFFER_PLACEMENT from{{{{aliases[1].data()}, source_offsets[i]}}};
-         const D3D12DDIARG_BUFFER_PLACEMENT to{{{{aliases[3].data()}, destination_offsets[i]}}};
-         commands.pfnCopyBufferRegion(list.hDrvCommandList, to, from, lengths[i]);
-      }
-      commands.pfnCloseCommandList(list.hDrvCommandList);
       if (!runtime.errors)
-         queue_funcs.pfnExecuteCommandLists(queue_request.hDrvCommandQueue, 1, &list.hDrvCommandList);
+         queue_funcs.pfnExecuteCommandLists(queue_request.hDrvCommandQueue, list_count, lists);
       copied = !runtime.errors && queue.rendered == 1 && queue.retired == 1 &&
-         queue.last_indirect_bytes == 2 * sizeof(droidvm::adreno::BufferCopyPacket) &&
+         queue.last_indirect_bytes == (shared ? 1 : 2) * sizeof(droidvm::adreno::BufferCopyPacket) &&
          queue.notifications == (runtime.use_events ? 1u : 0u) &&
          queue.native.ContextId == runtime.owner.native.ContextId;
       exact = copied;
@@ -162,7 +193,9 @@ bool buffer_alias_and_read(Runtime &runtime, D3D12DDI_HDEVICE device,
             for (UINT word = 0; word < backing_bytes / 4; ++word) {
                const UINT byte = word * 4;
                uint32_t expected = allocation_index ? guard : pattern(word);
-               if (allocation_index)
+               if (shared && !allocation_index && byte < logical_bytes)
+                  expected = pattern((capture_offset + byte) / 4);
+               if (!shared && allocation_index)
                   for (UINT i = 0; i < 2; ++i)
                      if (byte >= capture_offset + destination_offsets[i] &&
                          byte - (capture_offset + destination_offsets[i]) < lengths[i])
@@ -181,13 +214,16 @@ bool buffer_alias_and_read(Runtime &runtime, D3D12DDI_HDEVICE device,
             exact = unlock(&runtime, &release) == S_OK && exact;
          }
       }
-      core.pfnDestroyCommandList(device, list.hDrvCommandList);
    }
+   while (created_lists)
+      core.pfnDestroyCommandList(device, lists[--created_lists]);
    if (allocator_created)
       core.pfnDestroyCommandAllocator(device, allocator.hDrvCommandAllocator);
    if (queue_created)
       core.pfnDestroyCommandQueue(device, queue_request.hDrvCommandQueue);
    const bool queue_closed = queue_created && queue.created == 1 && queue.destroyed == 1 && !queue.kernel_context;
+   if (prefix_created)
+      core.pfnDestroyHeapAndResource(device, {}, {prefix.data()});
    for (UINT i = 4; i-- > 0;)
       if (aliases_created[i])
          core.pfnDestroyHeapAndResource(device, {}, {aliases[i].data()});
@@ -196,6 +232,15 @@ bool buffer_alias_and_read(Runtime &runtime, D3D12DDI_HDEVICE device,
          core.pfnDestroyHeapAndResource(device, {heaps[i].data()}, {parents[i].data()});
    pass = pass && parents_retired && list_created && copied && exact && queue_closed &&
       runtime.allocated == 3 && runtime.released == 3 && runtime.resources.empty() && !runtime.errors;
+   if (shared) {
+      std::printf("Shared allocation GPU copy bytes=%u backing_bytes_checked=%u mismatches=%u "
+                  "rendered=%u retired=%u parent_before_submit=%u queue_cleanup=%u pass=%u\n",
+                  logical_bytes, 2 * backing_bytes, mismatch_count, queue.rendered, queue.retired,
+                  parents_retired, queue_closed, pass);
+      return pass;
+   }
+   if (runtime.split_alias_copies)
+      std::printf("Alias copy command_lists=%u\n", list_created ? list_count : 0);
    std::printf("Alias GPU copy bytes=1536 backing_bytes_checked=%u guard_bytes=%u source_unchanged=%u "
                "mismatches=%u rendered=%u retired=%u events=%u completion_queries=%u "
                "parent_before_submit=%u queue_cleanup=%u pass=%u\n",

@@ -11,6 +11,7 @@
 
 #ifdef DROIDVM_EXPERIMENTAL_COMPUTE
 #include "shader-probe-dxbc-tokens.h"
+#include "root-data-shader-tokens.h"
 #include "graphics-probe-dxbc-tokens.h"
 #endif
 
@@ -49,12 +50,15 @@ struct Runtime {
    bool reject_escape = false;
    bool heap_only = false;
    bool buffer_alias = false;
+   bool split_alias_copies = false;
+   bool shared_alias_copy = false;
    bool use_events = true;
    bool measure = false;
    bool small_grid = false;
    bool variant_shader = false;
    bool bounded_view = false;
    bool descriptor_table = false;
+   unsigned root_data_mode = 0;
    bool repeat_dispatch = false;
    bool color_clear = false;
    bool graphics_shader = false;
@@ -72,12 +76,15 @@ struct Probe {
    unsigned adapters = 0;
    bool heap_only = false;
    bool buffer_alias = false;
+   bool split_alias_copies = false;
+   bool shared_alias_copy = false;
    bool use_events = true;
    bool measure = false;
    bool small_grid = false;
    bool variant_shader = false;
    bool bounded_view = false;
    bool descriptor_table = false;
+   unsigned root_data_mode = 0;
    bool repeat_dispatch = false;
    bool color_clear = false;
    bool graphics_shader = false;
@@ -543,6 +550,33 @@ bool compute_and_read(Runtime &runtime, D3D12DDI_HDEVICE device, const D3D12DDI_
       return false;
    }
 
+   Storage input_heap_slot = storage(sizes.Heap), input_resource_slot = storage(sizes.Resource);
+   const D3D12DDI_HHEAP input_heap{input_heap_slot.data()};
+   const D3D12DDI_HRESOURCE input_resource{input_resource_slot.data()};
+   HRESULT input_status = S_OK;
+   bool input_created = false;
+   constexpr UINT input_offset = 256, input_index = 7, input_value = 0x1357abcd;
+   uint64_t input_address = 0;
+   if (runtime.root_data_mode >= 2) {
+      auto input_desc = buffer;
+      input_desc.Flags = {};
+      input_desc.Width = page;
+      input_desc.InitialResourceState = D3D12DDI_RESOURCE_STATE_VERTEX_AND_CONSTANT_BUFFER;
+      input_status = core.pfnCreateHeapAndResource(device, &heap_desc, input_heap, {&input_resource_slot},
+                                                  &input_desc, nullptr, input_resource);
+      input_created = input_status == S_OK;
+      void *input_map = nullptr;
+      if (input_status == S_OK && core.pfnMapHeap(device, input_heap, &input_map) == S_OK && input_map) {
+         std::fill_n(static_cast<uint32_t *>(input_map), page / 4, 0xc0ffee01);
+         auto *words = reinterpret_cast<uint32_t *>(static_cast<unsigned char *>(input_map) + input_offset);
+         words[0] = input_index; words[1] = input_value;
+         core.pfnUnmapHeap(device, input_heap);
+         input_address = core.pfnCheckResourceVirtualAddress(device, input_resource) + input_offset;
+      } else {
+         input_status = E_FAIL;
+      }
+   }
+
    Queue physical{&runtime};
    D3D12DDIARG_CREATECOMMANDQUEUE_0001 queue{};
    queue.QueueFlags = D3D12DDI_COMMAND_QUEUE_FLAG_COMPUTE;
@@ -563,7 +597,8 @@ bool compute_and_read(Runtime &runtime, D3D12DDI_HDEVICE device, const D3D12DDI_
    list.hDrvCommandList = {list_slot.data()};
    const HRESULT list_status = SUCCEEDED(allocator_status) ? core.pfnCreateCommandList(device, &list) : E_FAIL;
 
-   D3D12DDI_ROOT_PARAMETER parameter{};
+   D3D12DDI_ROOT_PARAMETER parameters[2]{};
+   auto &parameter = parameters[0];
    parameter.ParameterType = D3D12DDI_ROOT_PARAMETER_TYPE_UAV;
    D3D12DDI_DESCRIPTOR_RANGE uav_range{D3D12DDI_DESCRIPTOR_RANGE_TYPE_UAV, 1, 0, 0, 0};
    if (runtime.descriptor_table) {
@@ -571,14 +606,26 @@ bool compute_and_read(Runtime &runtime, D3D12DDI_HDEVICE device, const D3D12DDI_
       parameter.DescriptorTable = {1, &uav_range};
    }
    D3D12DDI_ROOT_SIGNATURE signature{};
-   signature.NumParameters = 1;
-   signature.pRootParameters = &parameter;
+   signature.NumParameters = runtime.root_data_mode ? 2 : 1;
+   signature.pRootParameters = parameters;
+   D3D12DDI_DESCRIPTOR_RANGE cbv_range{D3D12DDI_DESCRIPTOR_RANGE_TYPE_CBV, 1, 0, 0, 0};
+   if (runtime.root_data_mode == 1) {
+      parameters[1].ParameterType = D3D12DDI_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS;
+      parameters[1].Constants.Num32BitValues = 4;
+   } else if (runtime.root_data_mode == 2) {
+      parameters[1].ParameterType = D3D12DDI_ROOT_PARAMETER_TYPE_CBV;
+   } else if (runtime.root_data_mode == 3) {
+      parameters[1].ParameterType = D3D12DDI_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE;
+      parameters[1].DescriptorTable = {1, &cbv_range};
+   }
    const D3D12DDIARG_CREATE_ROOT_SIGNATURE_0001 root_desc{&signature, 1};
    auto root_slot = storage(core.pfnCalcPrivateRootSignatureSize(device, &root_desc));
    const D3D12DDI_HROOTSIGNATURE root{root_slot.data()};
    const HRESULT root_status = core.pfnCreateRootSignature(device, &root_desc, root);
-   std::vector<uint32_t> shader_tokens(std::begin(probe_tokens), std::end(probe_tokens));
-   if (runtime.variant_shader)
+   std::vector<uint32_t> shader_tokens = runtime.root_data_mode
+      ? std::vector<uint32_t>(std::begin(root_data_tokens), std::end(root_data_tokens))
+      : std::vector<uint32_t>(std::begin(probe_tokens), std::end(probe_tokens));
+   if (runtime.variant_shader && !runtime.root_data_mode)
       shader_tokens[31] = 7; // Use a different stride between Z workgroup planes.
    auto shader_slot = storage(core.pfnCalcPrivateShaderSize(device, shader_tokens.data(), root, nullptr));
    const D3D12DDI_HSHADER shader{shader_slot.data()};
@@ -603,7 +650,7 @@ bool compute_and_read(Runtime &runtime, D3D12DDI_HDEVICE device, const D3D12DDI_
    Storage descriptor_slots[2];
    D3D12DDI_HDESCRIPTORHEAP descriptor_heaps[2]{};
    bool descriptor_created[2]{};
-   D3D12DDI_GPU_DESCRIPTOR_HANDLE table{};
+   D3D12DDI_GPU_DESCRIPTOR_HANDLE table{}, input_table{};
    if (runtime.descriptor_table) {
       for (unsigned i = 0; i < 2; ++i) {
          if (i)
@@ -624,6 +671,11 @@ bool compute_and_read(Runtime &runtime, D3D12DDI_HDEVICE device, const D3D12DDI_
          uav.Buffer.FirstElement = offset / 4;
          uav.Buffer.NumElements = runtime.bounded_view ? 6 : (page - offset) / 4;
          uav.Buffer.StructureByteStride = 4;
+         if (runtime.root_data_mode) {
+            uav.Format = DXGI_FORMAT_R32_TYPELESS;
+            uav.Buffer.StructureByteStride = 0;
+            uav.Buffer.Flags = D3D12DDI_BUFFER_UAV_FLAG_RAW;
+         }
          core.pfnCreateUnorderedAccessView(device, &uav, source);
          const D3D12DDI_CPU_DESCRIPTOR_HANDLE middle{source.ptr + stride};
          core.pfnCopyDescriptorsSimple(device, 1, middle, source, descriptor_desc.Type);
@@ -634,6 +686,13 @@ bool compute_and_read(Runtime &runtime, D3D12DDI_HDEVICE device, const D3D12DDI_
          core.pfnCreateUnorderedAccessView(device, &uav, source);
          core.pfnCreateUnorderedAccessView(device, &uav, middle);
          table = {gpu.ptr + 2 * stride};
+         if (runtime.root_data_mode == 3 && input_address) {
+            const D3D12DDI_CONSTANT_BUFFER_VIEW_DESC cbv{input_address, 256, 0};
+            core.pfnCreateConstantBufferView(device, &cbv, middle);
+            const D3D12DDI_CPU_DESCRIPTOR_HANDLE input_target{target.ptr + 3 * stride};
+            core.pfnCopyDescriptorsSimple(device, 1, input_target, middle, descriptor_desc.Type);
+            input_table = {gpu.ptr + 3 * stride};
+         }
          descriptors_ok = gpu.ptr && stride && !runtime.errors;
          std::printf("Compute descriptor table elements=%u buffer_bytes=%llu copied=2 sources_null=2 pass=%u\n",
                      runtime.bounded_view ? 6u : (page - offset) / 4,
@@ -643,10 +702,11 @@ bool compute_and_read(Runtime &runtime, D3D12DDI_HDEVICE device, const D3D12DDI_
    bool exact = false;
    void *mapped = nullptr;
    const auto address = core.pfnCheckResourceVirtualAddress(device, resource);
-   const uint32_t depth = runtime.small_grid ? 1 : 2;
-   const uint32_t written = runtime.bounded_view ? 6 : 6 * depth;
+   const uint32_t depth = runtime.root_data_mode || runtime.small_grid ? 1 : 2;
+   const uint32_t written = runtime.root_data_mode ? (runtime.bounded_view ? 0 : 1) :
+      runtime.bounded_view ? 6 : 6 * depth;
    const unsigned dispatch_count = runtime.repeat_dispatch ? 12 : 1;
-   if (SUCCEEDED(queue_status) && SUCCEEDED(list_status) && SUCCEEDED(pipeline_status) && descriptors_ok && address &&
+   if (SUCCEEDED(queue_status) && SUCCEEDED(list_status) && SUCCEEDED(pipeline_status) && SUCCEEDED(input_status) && descriptors_ok && address &&
        SUCCEEDED(core.pfnMapHeap(device, heap, &mapped)) && mapped) {
       std::fill_n(static_cast<uint32_t *>(mapped), page / 4, guard);
       core.pfnUnmapHeap(device, heap);
@@ -660,12 +720,24 @@ bool compute_and_read(Runtime &runtime, D3D12DDI_HDEVICE device, const D3D12DDI_
             commands.pfnSetComputeRootUnorderedAccessView(list.hDrvCommandList, 0, address + offset);
          }
       };
-      bind_output();
+      const auto bind_input = [&] {
+         if (runtime.root_data_mode == 1) {
+            const UINT tail[]{input_value, 0, 0};
+            commands.pfnSetComputeRoot32BitConstant(list.hDrvCommandList, 1, input_index, 0);
+            commands.pfnSetComputeRoot32BitConstants(list.hDrvCommandList, 1, 3, tail, 1);
+         } else if (runtime.root_data_mode == 2) {
+            commands.pfnSetComputeRootConstantBufferView(list.hDrvCommandList, 1, input_address);
+         } else if (runtime.root_data_mode == 3) {
+            commands.pfnSetComputeRootDescriptorTable(list.hDrvCommandList, 1, input_table);
+         }
+      };
+      bind_output(); bind_input();
       if (commands.pfnClearRootArguments) {
          commands.pfnClearRootArguments(list.hDrvCommandList);
-         bind_output();
+         bind_output(); bind_input();
       }
-      commands.pfnDispatch(list.hDrvCommandList, 2, 3, depth);
+      commands.pfnDispatch(list.hDrvCommandList, runtime.root_data_mode ? 1 : 2,
+                            runtime.root_data_mode ? 1 : 3, depth);
       commands.pfnCloseCommandList(list.hDrvCommandList);
       LARGE_INTEGER frequency{}, start{}, end{};
       QueryPerformanceFrequency(&frequency);
@@ -685,7 +757,8 @@ bool compute_and_read(Runtime &runtime, D3D12DDI_HDEVICE device, const D3D12DDI_
             const uint32_t stride = runtime.variant_shader ? 7 : 6;
             const bool second_plane = depth == 2 && !runtime.bounded_view &&
                thread >= stride && thread - stride < 6;
-            const uint32_t expected = first_plane || second_plane ? thread : guard;
+            const uint32_t expected = runtime.root_data_mode ?
+               (thread == input_index && !runtime.bounded_view ? input_value : guard) : first_plane || second_plane ? thread : guard;
             if (data[i] != expected) {
                std::printf("Compute mismatch offset=%u actual=%x\n", i * 4, data[i]);
                exact = false;
@@ -694,6 +767,21 @@ bool compute_and_read(Runtime &runtime, D3D12DDI_HDEVICE device, const D3D12DDI_
          }
          core.pfnUnmapHeap(device, heap);
       }
+   }
+   bool input_exact = true;
+   if (input_created) {
+      void *input_map = nullptr;
+      input_exact = core.pfnMapHeap(device, input_heap, &input_map) == S_OK && input_map;
+      if (input_map) {
+         const auto *words = static_cast<const uint32_t *>(input_map);
+         for (UINT i = 0; i < page / 4; ++i) {
+            const auto expected = i == input_offset / 4 ? input_index :
+               i == input_offset / 4 + 1 ? input_value : 0xc0ffee01u;
+            input_exact = input_exact && words[i] == expected;
+         }
+         core.pfnUnmapHeap(device, input_heap);
+      }
+      std::printf("Native CBV input source_and_guards=%u bytes=%u\n", input_exact, page);
    }
    if (SUCCEEDED(list_status))
       core.pfnDestroyCommandList(device, list.hDrvCommandList);
@@ -710,13 +798,16 @@ bool compute_and_read(Runtime &runtime, D3D12DDI_HDEVICE device, const D3D12DDI_
    for (unsigned i = 2; i-- > 0;)
       if (descriptor_created[i])
          core.pfnDestroyDescriptorHeap(device, descriptor_heaps[i]);
+   if (input_created)
+      core.pfnDestroyHeapAndResource(device, input_heap, input_resource);
    core.pfnDestroyHeapAndResource(device, heap, resource);
-   const bool passed = exact && physical.rendered == dispatch_count && physical.retired == dispatch_count &&
+   const bool passed = exact && input_exact && physical.rendered == dispatch_count && physical.retired == dispatch_count &&
       physical.notifications == dispatch_count && physical.created == 1 && physical.destroyed == 1 && !physical.kernel_context;
    std::printf("DDI Dispatch readback words=%u guards=%u rendered=%u retired=%u cleanup=%u pass=%u\n",
       written, exact, physical.rendered, physical.retired, physical.destroyed, passed);
-   std::printf("Dispatch fixture grid=2x3x%u variant=%u bounded=%u\n",
-      depth, runtime.variant_shader, runtime.bounded_view);
+   std::printf("Dispatch fixture grid=%ux%ux%u variant=%u bounded=%u root_data=%u\n",
+      runtime.root_data_mode ? 1u : 2u, runtime.root_data_mode ? 1u : 3u,
+      depth, runtime.variant_shader, runtime.bounded_view, runtime.root_data_mode);
    return passed;
 }
 #endif
@@ -1085,7 +1176,7 @@ bool exercise(Runtime &runtime, PFND3D12DDI_OPENADAPTER open_adapter)
    if (SUCCEEDED(device_status))
       adapter.pfnDestroyDevice(request.hDrvDevice);
    const HRESULT closed = adapter.pfnCloseAdapter(open.hAdapter);
-   unsigned allocations = runtime.buffer_alias ? 3 : runtime.heap_only ? 2 : 4;
+   unsigned allocations = runtime.buffer_alias ? 3 : runtime.heap_only ? 2 : runtime.root_data_mode >= 2 ? 5 : 4;
    if (runtime.graphics_shader)
       allocations = 0;
    else if (runtime.color_clear)
@@ -1112,12 +1203,15 @@ bool test_adapter(const tu_wddm_adapter_info *identity, void *opaque)
    Runtime runtime{};
    runtime.heap_only = probe.heap_only;
    runtime.buffer_alias = probe.buffer_alias;
+   runtime.split_alias_copies = probe.split_alias_copies;
+   runtime.shared_alias_copy = probe.shared_alias_copy;
    runtime.use_events = probe.use_events;
    runtime.measure = probe.measure;
    runtime.small_grid = probe.small_grid;
    runtime.variant_shader = probe.variant_shader;
    runtime.bounded_view = probe.bounded_view;
    runtime.descriptor_table = probe.descriptor_table;
+   runtime.root_data_mode = probe.root_data_mode;
    runtime.repeat_dispatch = probe.repeat_dispatch;
    runtime.color_clear = probe.color_clear;
    runtime.graphics_shader = probe.graphics_shader;
@@ -1156,6 +1250,10 @@ int main(int argc, char **argv)
    for (int i = 1; i < argc; ++i) {
       if (!std::strcmp(argv[i], "--buffer-alias"))
          probe.buffer_alias = true;
+      if (!std::strcmp(argv[i], "--buffer-alias-batch"))
+         probe.buffer_alias = probe.split_alias_copies = true;
+      if (!std::strcmp(argv[i], "--buffer-alias-shared"))
+         probe.buffer_alias = probe.shared_alias_copy = true;
       if (!std::strcmp(argv[i], "--heap-only"))
          probe.heap_only = true;
       if (!std::strcmp(argv[i], "--poll"))
@@ -1166,6 +1264,14 @@ int main(int argc, char **argv)
          probe.small_grid = true;
       if (!std::strcmp(argv[i], "--compute-variant"))
          probe.variant_shader = true;
+      if (!std::strcmp(argv[i], "--compute-root-constants"))
+         probe.root_data_mode = 1;
+      if (!std::strcmp(argv[i], "--compute-cbv"))
+         probe.root_data_mode = 2;
+      if (!std::strcmp(argv[i], "--compute-cbv-table")) {
+         probe.root_data_mode = 3;
+         probe.descriptor_table = true;
+      }
       if (!std::strcmp(argv[i], "--compute-descriptor-table"))
          probe.descriptor_table = true;
       if (!std::strcmp(argv[i], "--compute-bounded"))
@@ -1200,13 +1306,13 @@ int main(int argc, char **argv)
       }
    }
    if (probe.buffer_alias && (probe.heap_only || probe.measure || argc != 2)) {
-      std::fputs("--buffer-alias must be the sole option for the native copy-profile alias DLL\n", stderr);
+      std::fputs("A buffer-alias option must be the sole option for the native copy-profile DLL\n", stderr);
       FreeLibrary(module);
       return 2;
    }
 #ifdef DROIDVM_EXPERIMENTAL_COMPUTE
    if (probe.buffer_alias) {
-      std::fputs("--buffer-alias requires the native copy-profile DLL\n", stderr);
+      std::fputs("Buffer-alias options require the native copy-profile DLL\n", stderr);
       FreeLibrary(module);
       return 2;
    }
