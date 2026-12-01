@@ -10,9 +10,10 @@ inline bool barrier_state_supported(const RuntimeList &list, const Resource &res
 {
    switch (state) {
    case D3D12DDI_RESOURCE_STATE_COMMON:
+      return !resource.pitch || list.flags == D3D12DDI_COMMAND_QUEUE_FLAG_3D;
    case D3D12DDI_RESOURCE_STATE_COPY_SOURCE:
    case D3D12DDI_RESOURCE_STATE_COPY_DEST:
-      return !resource.pitch || list.flags != D3D12DDI_COMMAND_QUEUE_FLAG_COPY;
+      return !resource.pitch || list.flags == D3D12DDI_COMMAND_QUEUE_FLAG_3D;
    case D3D12DDI_RESOURCE_STATE_RENDER_TARGET:
       return resource.pitch && list.flags == D3D12DDI_COMMAND_QUEUE_FLAG_3D;
    case D3D12DDI_RESOURCE_STATE_UNORDERED_ACCESS:

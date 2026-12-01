@@ -187,12 +187,12 @@
       {
         "file": "runtime-resource-barriers.h",
         "allocator_r0_build_manifest_match": false,
-        "sha256": "e2e9effa22e9ce153885f94631924e64934b8601700ebf8ae2c024456c692528"
+        "sha256": "04b72feb2265068f32c4ac736076d78863cc44c86bfd2b310095b4b0533fe058"
       },
       {
         "file": "resource-barrier-contract-test.cpp",
         "allocator_r0_build_manifest_match": false,
-        "sha256": "5a8895c6a0970af61367d3ec44ee22789873e2cafa16a80ed4330e5bf1b07b30"
+        "sha256": "9044ac16d0df650ccdd86e8967cc98116365c67c8b984a07f5503ea557ffb2b9"
       },
       {
         "file": "build-host-barrier-checks.py",
