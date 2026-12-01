@@ -27,6 +27,7 @@ struct Allocation {
 };
 
 struct RenderTargetHeap;
+struct BufferDescriptorHeap;
 struct Heap;
 struct Resource;
 
@@ -51,6 +52,7 @@ struct Device {
    std::mutex mutex;
    std::map<uint64_t, Allocation> allocations;
    RenderTargetHeap *render_target_heaps = nullptr;
+   BufferDescriptorHeap *buffer_descriptor_heaps = nullptr;
    Heap *heaps = nullptr;
    Resource *resources = nullptr;
    D3DDDICB_CREATEPAGINGQUEUE paging{};

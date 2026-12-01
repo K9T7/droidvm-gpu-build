@@ -54,6 +54,7 @@ struct Runtime {
    bool small_grid = false;
    bool variant_shader = false;
    bool bounded_view = false;
+   bool descriptor_table = false;
    bool repeat_dispatch = false;
    bool color_clear = false;
    bool graphics_shader = false;
@@ -76,6 +77,7 @@ struct Probe {
    bool small_grid = false;
    bool variant_shader = false;
    bool bounded_view = false;
+   bool descriptor_table = false;
    bool repeat_dispatch = false;
    bool color_clear = false;
    bool graphics_shader = false;
@@ -520,7 +522,7 @@ bool compute_and_read(Runtime &runtime, D3D12DDI_HDEVICE device, const D3D12DDI_
    constexpr uint32_t offset = 256;
    D3D12DDIARG_CREATERESOURCE_0003 buffer{};
    buffer.ResourceType = D3D12DDI_RT_BUFFER;
-   buffer.Width = runtime.bounded_view ? offset + 6 * sizeof(uint32_t) : page;
+   buffer.Width = runtime.bounded_view && !runtime.descriptor_table ? offset + 6 * sizeof(uint32_t) : page;
    buffer.Height = buffer.DepthOrArraySize = buffer.MipLevels = buffer.SampleDesc.Count = 1;
    buffer.Layout = D3D12DDI_TL_ROW_MAJOR;
    buffer.Flags = D3D12DDI_RESOURCE_FLAG_0022_UNORDERED_ACCESS;
@@ -563,6 +565,11 @@ bool compute_and_read(Runtime &runtime, D3D12DDI_HDEVICE device, const D3D12DDI_
 
    D3D12DDI_ROOT_PARAMETER parameter{};
    parameter.ParameterType = D3D12DDI_ROOT_PARAMETER_TYPE_UAV;
+   D3D12DDI_DESCRIPTOR_RANGE uav_range{D3D12DDI_DESCRIPTOR_RANGE_TYPE_UAV, 1, 0, 0, 0};
+   if (runtime.descriptor_table) {
+      parameter.ParameterType = D3D12DDI_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE;
+      parameter.DescriptorTable = {1, &uav_range};
+   }
    D3D12DDI_ROOT_SIGNATURE signature{};
    signature.NumParameters = 1;
    signature.pRootParameters = &parameter;
@@ -590,22 +597,73 @@ bool compute_and_read(Runtime &runtime, D3D12DDI_HDEVICE device, const D3D12DDI_
                static_cast<unsigned long>(list_status), static_cast<unsigned long>(root_status),
                static_cast<unsigned long>(pipeline_status));
 
+   bool descriptors_ok = !runtime.descriptor_table;
+   D3D12DDIARG_CREATE_DESCRIPTOR_HEAP_0001 descriptor_desc{
+      D3D12DDI_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV, 4, D3D12DDI_DESCRIPTOR_HEAP_FLAG_CPU_VISIBLE, 1};
+   Storage descriptor_slots[2];
+   D3D12DDI_HDESCRIPTORHEAP descriptor_heaps[2]{};
+   bool descriptor_created[2]{};
+   D3D12DDI_GPU_DESCRIPTOR_HANDLE table{};
+   if (runtime.descriptor_table) {
+      for (unsigned i = 0; i < 2; ++i) {
+         if (i)
+            descriptor_desc.Flags |= D3D12DDI_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE;
+         descriptor_slots[i] = storage(core.pfnCalcPrivateDescriptorHeapSize(device, &descriptor_desc));
+         descriptor_heaps[i] = {descriptor_slots[i].data()};
+         descriptor_created[i] = !descriptor_slots[i].empty() &&
+            core.pfnCreateDescriptorHeap(device, &descriptor_desc, descriptor_heaps[i]) == S_OK;
+      }
+      if (descriptor_created[0] && descriptor_created[1]) {
+         const auto source = core.pfnGetCPUDescriptorHandleForHeapStart(device, descriptor_heaps[0]);
+         const auto target = core.pfnGetCPUDescriptorHandleForHeapStart(device, descriptor_heaps[1]);
+         const auto gpu = core.pfnGetGPUDescriptorHandleForHeapStart(device, descriptor_heaps[1]);
+         const auto stride = core.pfnGetDescriptorSizeInBytes(device, descriptor_desc.Type);
+         D3D12DDIARG_CREATE_UNORDERED_ACCESS_VIEW_0002 uav{};
+         uav.hDrvResource = resource;
+         uav.ResourceDimension = D3D12DDI_RD_BUFFER;
+         uav.Buffer.FirstElement = offset / 4;
+         uav.Buffer.NumElements = runtime.bounded_view ? 6 : (page - offset) / 4;
+         uav.Buffer.StructureByteStride = 4;
+         core.pfnCreateUnorderedAccessView(device, &uav, source);
+         const D3D12DDI_CPU_DESCRIPTOR_HANDLE middle{source.ptr + stride};
+         core.pfnCopyDescriptorsSimple(device, 1, middle, source, descriptor_desc.Type);
+         const D3D12DDI_CPU_DESCRIPTOR_HANDLE final{target.ptr + 2 * stride};
+         core.pfnCopyDescriptors(device, 1, &final, nullptr, 1, &middle, nullptr, descriptor_desc.Type);
+         // Source slot replacement must not change the descriptor copy.
+         uav.hDrvResource = {};
+         core.pfnCreateUnorderedAccessView(device, &uav, source);
+         core.pfnCreateUnorderedAccessView(device, &uav, middle);
+         table = {gpu.ptr + 2 * stride};
+         descriptors_ok = gpu.ptr && stride && !runtime.errors;
+         std::printf("Compute descriptor table elements=%u buffer_bytes=%llu copied=2 sources_null=2 pass=%u\n",
+                     runtime.bounded_view ? 6u : (page - offset) / 4,
+                     static_cast<unsigned long long>(buffer.Width), descriptors_ok);
+      }
+   }
    bool exact = false;
    void *mapped = nullptr;
    const auto address = core.pfnCheckResourceVirtualAddress(device, resource);
    const uint32_t depth = runtime.small_grid ? 1 : 2;
    const uint32_t written = runtime.bounded_view ? 6 : 6 * depth;
    const unsigned dispatch_count = runtime.repeat_dispatch ? 12 : 1;
-   if (SUCCEEDED(queue_status) && SUCCEEDED(list_status) && SUCCEEDED(pipeline_status) && address &&
+   if (SUCCEEDED(queue_status) && SUCCEEDED(list_status) && SUCCEEDED(pipeline_status) && descriptors_ok && address &&
        SUCCEEDED(core.pfnMapHeap(device, heap, &mapped)) && mapped) {
       std::fill_n(static_cast<uint32_t *>(mapped), page / 4, guard);
       core.pfnUnmapHeap(device, heap);
       commands.pfnSetComputeRootSignature(list.hDrvCommandList, root);
       commands.pfnSetPipelineState(list.hDrvCommandList, pipeline.hDrvPipelineState);
-      commands.pfnSetComputeRootUnorderedAccessView(list.hDrvCommandList, 0, address + offset);
+      const auto bind_output = [&] {
+         if (runtime.descriptor_table) {
+            commands.pfnSetDescriptorHeaps(list.hDrvCommandList, 1, &descriptor_heaps[1]);
+            commands.pfnSetComputeRootDescriptorTable(list.hDrvCommandList, 0, table);
+         } else {
+            commands.pfnSetComputeRootUnorderedAccessView(list.hDrvCommandList, 0, address + offset);
+         }
+      };
+      bind_output();
       if (commands.pfnClearRootArguments) {
          commands.pfnClearRootArguments(list.hDrvCommandList);
-         commands.pfnSetComputeRootUnorderedAccessView(list.hDrvCommandList, 0, address + offset);
+         bind_output();
       }
       commands.pfnDispatch(list.hDrvCommandList, 2, 3, depth);
       commands.pfnCloseCommandList(list.hDrvCommandList);
@@ -649,6 +707,9 @@ bool compute_and_read(Runtime &runtime, D3D12DDI_HDEVICE device, const D3D12DDI_
       core.pfnDestroyCommandAllocator(device, allocator.hDrvCommandAllocator);
    if (SUCCEEDED(queue_status))
       core.pfnDestroyCommandQueue(device, queue.hDrvCommandQueue);
+   for (unsigned i = 2; i-- > 0;)
+      if (descriptor_created[i])
+         core.pfnDestroyDescriptorHeap(device, descriptor_heaps[i]);
    core.pfnDestroyHeapAndResource(device, heap, resource);
    const bool passed = exact && physical.rendered == dispatch_count && physical.retired == dispatch_count &&
       physical.notifications == dispatch_count && physical.created == 1 && physical.destroyed == 1 && !physical.kernel_context;
@@ -1056,6 +1117,7 @@ bool test_adapter(const tu_wddm_adapter_info *identity, void *opaque)
    runtime.small_grid = probe.small_grid;
    runtime.variant_shader = probe.variant_shader;
    runtime.bounded_view = probe.bounded_view;
+   runtime.descriptor_table = probe.descriptor_table;
    runtime.repeat_dispatch = probe.repeat_dispatch;
    runtime.color_clear = probe.color_clear;
    runtime.graphics_shader = probe.graphics_shader;
@@ -1104,6 +1166,8 @@ int main(int argc, char **argv)
          probe.small_grid = true;
       if (!std::strcmp(argv[i], "--compute-variant"))
          probe.variant_shader = true;
+      if (!std::strcmp(argv[i], "--compute-descriptor-table"))
+         probe.descriptor_table = true;
       if (!std::strcmp(argv[i], "--compute-bounded"))
          probe.bounded_view = true;
       if (!std::strcmp(argv[i], "--compute-repeat"))

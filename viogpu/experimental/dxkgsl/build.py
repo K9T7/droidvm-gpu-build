@@ -86,13 +86,16 @@ def main() -> int:
             ("copy-umd", [str(HERE / "adapter.cpp"), *sources, "-shared"], "viogpud3d12_kgsl.dll"),
             ("copy-probe", [str(HERE / "runtime-queue-probe.cpp"), *sources], "DxKgslRuntimeQueue1201.exe"),
             ("rtv-contract", [str(HERE / "rtv-descriptor-contract-test.cpp")], "DxKgslRtvContract1201.exe"),
+            ("buffer-descriptor-contract", [str(HERE / "buffer-descriptor-contract-test.cpp")], "DxKgslBufferDescriptorContract1201.exe"),
             ("heap-contract", [str(HERE / "heap-contract-test.cpp"), *sources], "DxKgslHeapContract1201.exe"),
             ("alias-contract", [str(HERE / "alias-contract-test.cpp"), *sources], "DxKgslAliasContract1201.exe"),
         ]
         readobj = compiler.parent / "llvm-readobj"
         for name, inputs, filename in targets:
             output = out / filename
-            strict = ["-Werror"] if name == "rtv-contract" else []
+            strict = ["-Werror"] if name in ("rtv-contract", "buffer-descriptor-contract") else []
+            if name == "buffer-descriptor-contract":
+                strict += ["-Wno-missing-field-initializers", "-DDROIDVM_EXPERIMENTAL_COMPUTE"]
             run(name, [*flags, *strict, *inputs, "-static", "-o", str(output)])
             pe = run(name + "-pe", [str(readobj), "--file-headers", "--coff-imports", "--coff-exports", str(output)])
             if "Machine: IMAGE_FILE_MACHINE_ARM64 (0xAA64)" not in pe:
