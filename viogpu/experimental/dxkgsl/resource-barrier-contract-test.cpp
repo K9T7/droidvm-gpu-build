@@ -155,6 +155,9 @@ int main()
       auto b = f.transition(D3D12DDI_RESOURCE_STATE_COPY_SOURCE, D3D12DDI_RESOURCE_STATE_RENDER_TARGET);
       b.Transition.hResource = {&f.image};
       f.call(&b, 1, flags == D3D12DDI_COMMAND_QUEUE_FLAG_3D ? S_OK : DXGI_ERROR_UNSUPPORTED);
+      b = f.transition(D3D12DDI_RESOURCE_STATE_COMMON, D3D12DDI_RESOURCE_STATE_COPY_SOURCE);
+      b.Transition.hResource = {&f.image};
+      f.call(&b, 1, flags == D3D12DDI_COMMAND_QUEUE_FLAG_3D ? S_OK : DXGI_ERROR_UNSUPPORTED);
    }
    {
       Fixture f; f.list.flags = D3D12DDI_COMMAND_QUEUE_FLAG_COMPUTE; f.allocation.uav_bytes = 4096;
