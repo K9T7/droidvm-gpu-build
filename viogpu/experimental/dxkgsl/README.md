@@ -105,3 +105,20 @@ does not consume unpublished compiler objects or promise a reproducible shader
 rebuild. Closing that dependency/configuration boundary is a separate source
 milestone. The native runtime and copy target require no VKD3D/DXVK runtime,
 Mesa compiler build or Vulkan loader.
+
+## Buffer aliases
+
+The standalone copy profile supports resource-only R0 creation with
+`ReuseBufferGPUVA` for ordinary committed buffers. A child has its own
+logical extent and offset, while sharing the existing WDDM allocation.
+The last surviving resource or heap releases that allocation. This supports
+nested aliases and destruction of the original resource before submission.
+The graphics and compute profile still requires per-resource GPUVA ranges
+before it can support these aliases.
+
+Run `DxKgslRuntimeQueue1201.exe --buffer-alias` beside the built copy DLL
+to verify the real WDDM callback path. On the ARM64 guest, the fixture
+destroyed and overwrote the parent and intermediate alias slots before
+recording, copied 1,536 bytes in one retired submission, checked all 512 KiB
+of source and destination backing including guards, and released all three
+allocations. The build also produces a CPU-only alias contract fixture.

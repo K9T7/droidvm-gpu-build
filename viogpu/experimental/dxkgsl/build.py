@@ -87,6 +87,7 @@ def main() -> int:
             ("copy-probe", [str(HERE / "runtime-queue-probe.cpp"), *sources], "DxKgslRuntimeQueue1201.exe"),
             ("rtv-contract", [str(HERE / "rtv-descriptor-contract-test.cpp")], "DxKgslRtvContract1201.exe"),
             ("heap-contract", [str(HERE / "heap-contract-test.cpp"), *sources], "DxKgslHeapContract1201.exe"),
+            ("alias-contract", [str(HERE / "alias-contract-test.cpp"), *sources], "DxKgslAliasContract1201.exe"),
         ]
         readobj = compiler.parent / "llvm-readobj"
         for name, inputs, filename in targets:

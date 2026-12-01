@@ -23,49 +23,48 @@ inline D3D12DDI_RESOURCE_ALLOCATION_INFO committed_resource_allocation_info(uint
 inline void APIENTRY existing_resource_allocation_info(D3D12DDI_HDEVICE handle,
    D3D12DDI_HRESOURCE resource, D3D12DDI_RESOURCE_ALLOCATION_INFO *out, D3DKMT_HANDLE *allocation)
 {
-   if (out)
-      *out = {};
-   if (allocation)
-      *allocation = 0;
+   if (out) *out = {};
+   if (allocation) *allocation = 0;
    auto *device = static_cast<Device *>(handle.pDrvPrivate);
-   if (!device)
-      return;
-   const auto *res = static_cast<const Resource *>(resource.pDrvPrivate);
-   if (!out || !allocation || !res || !res->heap || res->heap->device != device ||
-       !res->heap->allocation) {
-      device->report_error({device->domain.runtime_device}, E_INVALIDARG);
-      return;
+   if (!device) return;
+   HRESULT status = E_INVALIDARG;
+   {
+      const std::lock_guard<std::mutex> lock(device->mutex);
+      const auto *res = find_resource(*device, resource.pDrvPrivate);
+      if (out && allocation && res && res->heap && res->heap->allocation) {
+         const auto info = committed_resource_allocation_info(res->bytes, res->pitch != 0);
+         const auto &backing = *res->heap->allocation;
+         if (info.ResourceDataSize && backing.handle && res->offset <= backing.bytes &&
+             info.ResourceDataSize <= backing.bytes - res->offset) {
+            *out = info;
+            *allocation = backing.handle;
+            status = S_OK;
+         }
+      }
    }
-   const auto info = committed_resource_allocation_info(res->bytes, res->pitch != 0);
-   const auto &backing = *res->heap->allocation;
-   if (!info.ResourceDataSize || !backing.handle || info.ResourceDataSize > backing.bytes) {
-      device->report_error({device->domain.runtime_device}, E_INVALIDARG);
-      return;
-   }
-   // Return the resource requirement, separately from optional extra heap capacity.
-   // Queries work while evicted or unmapped and do not change allocation state.
-   *out = info;
-   *allocation = backing.handle;
+   if (FAILED(status))
+      device->report_error({device->domain.runtime_device}, status);
 }
 
 inline void APIENTRY resource_subresource_info(D3D12DDI_HDEVICE handle,
    D3D12DDI_HRESOURCE resource, UINT subresource, D3D12DDI_SUBRESOURCE_INFO *out)
 {
-   if (out)
-      *out = {};
+   if (out) *out = {};
    auto *device = static_cast<Device *>(handle.pDrvPrivate);
-   if (!device)
-      return;
-   const auto *res = static_cast<const Resource *>(resource.pDrvPrivate);
-   if (!out || !res || !res->heap || res->heap->device != device || subresource) {
-      device->report_error({device->domain.runtime_device}, E_INVALIDARG);
-      return;
+   if (!device) return;
+   HRESULT status = E_INVALIDARG;
+   {
+      const std::lock_guard<std::mutex> lock(device->mutex);
+      const auto *res = find_resource(*device, resource.pDrvPrivate);
+      if (out && res && !subresource) {
+         // Offset is relative to this logical resource, not the backing heap.
+         out->RowStride = res->pitch ? res->pitch : res->bytes;
+         out->DepthStride = res->bytes;
+         status = S_OK;
+      }
    }
-
-   // Every admitted resource is committed, linear, and has exactly one subresource.
-   // Its logical extent excludes the 64 KiB heap rounding and any trailing heap space.
-   out->RowStride = res->pitch ? res->pitch : res->bytes;
-   out->DepthStride = res->bytes;
+   if (FAILED(status))
+      device->report_error({device->domain.runtime_device}, status);
 }
 
 } // namespace droidvm::adreno

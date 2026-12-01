@@ -48,6 +48,7 @@ struct Runtime {
    unsigned errors = 0;
    bool reject_escape = false;
    bool heap_only = false;
+   bool buffer_alias = false;
    bool use_events = true;
    bool measure = false;
    bool small_grid = false;
@@ -69,6 +70,7 @@ struct Probe {
    PFND3D12DDI_OPENADAPTER open_adapter;
    unsigned adapters = 0;
    bool heap_only = false;
+   bool buffer_alias = false;
    bool use_events = true;
    bool measure = false;
    bool small_grid = false;
@@ -732,6 +734,7 @@ bool monitor_fence(Runtime &runtime, D3D12DDI_HDEVICE device,
 }
 
 #include "heap-only-probe.inc"
+#include "buffer-alias-probe.inc"
 
 bool copy_and_read(Runtime &runtime, D3D12DDI_HDEVICE device, const D3D12DDI_DEVICE_FUNCS_CORE_0003 &core,
                    const D3D12DDI_COMMAND_LIST_FUNCS_3D_0003 &commands,
@@ -1008,7 +1011,8 @@ bool exercise(Runtime &runtime, PFND3D12DDI_OPENADAPTER open_adapter)
    std::printf("Adapter memory UMA=%u IOCoherent=%u CacheCoherent=%u physical_mask=%u node=%u pass=%u\n",
                memory.UMA, memory.IOCoherent, memory.CacheCoherent, physical_mask, map, metadata_ok);
    const bool pass = SUCCEEDED(device_status) && table_ok && commands_ok && metadata_ok &&
-      (runtime.heap_only ? independent_heaps(runtime, request.hDrvDevice, core) :
+      (runtime.buffer_alias ? buffer_alias_and_read(runtime, request.hDrvDevice, core, commands, queues) :
+       runtime.heap_only ? independent_heaps(runtime, request.hDrvDevice, core) :
 #ifdef DROIDVM_EXPERIMENTAL_COMPUTE
       (runtime.graphics_shader ? with_graphics_shaders(runtime, request.hDrvDevice, core,
          [](D3D12DDI_HROOTSIGNATURE, D3D12DDI_HSHADER, D3D12DDI_HSHADER) { return true; }) :
@@ -1020,7 +1024,7 @@ bool exercise(Runtime &runtime, PFND3D12DDI_OPENADAPTER open_adapter)
    if (SUCCEEDED(device_status))
       adapter.pfnDestroyDevice(request.hDrvDevice);
    const HRESULT closed = adapter.pfnCloseAdapter(open.hAdapter);
-   unsigned allocations = runtime.heap_only ? 2 : 4;
+   unsigned allocations = runtime.buffer_alias ? 3 : runtime.heap_only ? 2 : 4;
    if (runtime.graphics_shader)
       allocations = 0;
    else if (runtime.color_clear)
@@ -1046,6 +1050,7 @@ bool test_adapter(const tu_wddm_adapter_info *identity, void *opaque)
    ++probe.adapters;
    Runtime runtime{};
    runtime.heap_only = probe.heap_only;
+   runtime.buffer_alias = probe.buffer_alias;
    runtime.use_events = probe.use_events;
    runtime.measure = probe.measure;
    runtime.small_grid = probe.small_grid;
@@ -1087,6 +1092,8 @@ int main(int argc, char **argv)
    Probe probe{&kernel, entry};
    unsigned repetitions = 1;
    for (int i = 1; i < argc; ++i) {
+      if (!std::strcmp(argv[i], "--buffer-alias"))
+         probe.buffer_alias = true;
       if (!std::strcmp(argv[i], "--heap-only"))
          probe.heap_only = true;
       if (!std::strcmp(argv[i], "--poll"))
@@ -1128,6 +1135,18 @@ int main(int argc, char **argv)
          probe.index_stride = !std::strcmp(argv[i], "--graphics-indexed32") ? 4 : 2;
       }
    }
+   if (probe.buffer_alias && (probe.heap_only || probe.measure || argc != 2)) {
+      std::fputs("--buffer-alias must be the sole option for the native copy-profile alias DLL\n", stderr);
+      FreeLibrary(module);
+      return 2;
+   }
+#ifdef DROIDVM_EXPERIMENTAL_COMPUTE
+   if (probe.buffer_alias) {
+      std::fputs("--buffer-alias requires the native copy-profile DLL\n", stderr);
+      FreeLibrary(module);
+      return 2;
+   }
+#endif
    const bool initialized = tu_wddm_runtime_init(&kernel);
    bool pass = initialized;
    for (unsigned i = 0; pass && i < repetitions; ++i) {
@@ -1146,7 +1165,7 @@ int main(int argc, char **argv)
                probe.graphics_draw ? "graphics draw" : probe.color_clear ? "color" : "compute",
                static_cast<unsigned>(pass));
 #else
-   std::printf("Native DDI %s pass=%u\n", probe.heap_only ? "independent heaps" : "copy", static_cast<unsigned>(pass));
+   std::printf("Native DDI %s pass=%u\n", probe.buffer_alias ? "buffer alias" : probe.heap_only ? "independent heaps" : "copy", static_cast<unsigned>(pass));
 #endif
    return pass ? 0 : 1;
 }
