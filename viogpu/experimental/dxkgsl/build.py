@@ -86,6 +86,7 @@ def main() -> int:
             ("copy-umd", [str(HERE / "adapter.cpp"), *sources, "-shared"], "viogpud3d12_kgsl.dll"),
             ("copy-probe", [str(HERE / "runtime-queue-probe.cpp"), *sources], "DxKgslRuntimeQueue1201.exe"),
             ("rtv-contract", [str(HERE / "rtv-descriptor-contract-test.cpp")], "DxKgslRtvContract1201.exe"),
+            ("heap-contract", [str(HERE / "heap-contract-test.cpp"), *sources], "DxKgslHeapContract1201.exe"),
         ]
         readobj = compiler.parent / "llvm-readobj"
         for name, inputs, filename in targets:

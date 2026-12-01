@@ -11,10 +11,14 @@
 
 namespace droidvm::adreno {
 
+struct Resource;
+
 struct Heap {
    Device *device;
    Allocation *allocation;
    bool cpu_visible;
+   Resource *resource = nullptr;
+   Heap *next = nullptr;
 };
 
 struct Resource {
@@ -25,6 +29,26 @@ struct Resource {
    uint32_t pitch = 0;
    DXGI_FORMAT format = DXGI_FORMAT_UNKNOWN;
 };
+
+// The caller holds device.mutex. Raw UMD handles are compared against live
+// registered objects before they are dereferenced.
+inline Heap *find_heap(Device &device, const void *handle)
+{
+   for (auto *heap = device.heaps; heap; heap = heap->next)
+      if (heap == handle)
+         return heap;
+   return nullptr;
+}
+
+inline Heap *find_resource_heap(Device &device, const void *handle)
+{
+   if (!handle)
+      return nullptr;
+   for (auto *heap = device.heaps; heap; heap = heap->next)
+      if (heap->resource == handle)
+         return heap;
+   return nullptr;
+}
 
 inline bool supported_color_format(DXGI_FORMAT format)
 {

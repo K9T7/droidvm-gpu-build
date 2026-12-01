@@ -22,9 +22,9 @@ struct ResidencyBatch {
                return E_INVALIDARG;
             const Heap *heap;
             if (objects[i].Type == D3D12DDI_HT_HEAP)
-               heap = static_cast<const Heap *>(objects[i].Handle);
+               heap = find_heap(device, objects[i].Handle);
             else if (objects[i].Type == D3D12DDI_HT_0012_RESOURCE)
-               heap = static_cast<const Resource *>(objects[i].Handle)->heap;
+               heap = find_resource_heap(device, objects[i].Handle);
             else
                return DXGI_ERROR_UNSUPPORTED;
             if (!heap || heap->device != &device || !heap->allocation->handle)
