@@ -12,6 +12,7 @@ static_assert(std::is_same_v<decltype(&runtime_copy_buffer_resource), PFND3D12DD
 static_assert(std::is_same_v<decltype(&record_resource_copy), PFND3D12DDI_RESOURCECOPY>);
 static_assert(std::is_same_v<decltype(&runtime_record_copy), PFND3D12DDI_COPYBUFFERREGION_0003>);
 static_assert(std::is_same_v<decltype(&runtime_execute), PFND3D12DDI_EXECUTECOMMANDLISTS>);
+static_assert(std::is_same_v<decltype(&record_barriers), PFND3D12DDI_RESOURCEBARRIER_0003>);
 
 namespace {
 struct Submission {
@@ -189,6 +190,39 @@ struct Fixture {
 
 int main()
 {
+   {
+      Fixture f;
+      HeapStorage backing{&f.device, &f.source, true};
+      Resource from{&backing, 64}, via{&backing, 64}, to{&backing, 64};
+      via.offset = 128; to.offset = 256;
+      for (auto *resource : {&from, &via, &to}) register_resource(f.device, *resource);
+      auto list = f.list(); list.closed = false;
+      runtime_copy_buffer_resource({&list}, {&via}, {&from});
+      D3D12DDIARG_RESOURCE_BARRIER_0003 barrier{};
+      barrier.Type = D3D12DDI_RESOURCE_BARRIER_TYPE_TRANSITION;
+      barrier.Transition = {{&via}, UINT32_MAX, D3D12DDI_RESOURCE_STATE_COPY_DEST,
+         D3D12DDI_RESOURCE_STATE_COPY_SOURCE};
+      record_barriers({&list}, 1, &barrier);
+      runtime_copy_buffer_resource({&list}, {&to}, {&via});
+      list.closed = true;
+      const D3D12DDI_HCOMMANDLIST handles[]{{&list}};
+      check(execute(f.queue, 1, handles) == S_OK && f.transport.renders == 1 && f.transport.retires == 1,
+            "dependent same-BO copies across a transition share one retired batch");
+      const auto &packets = f.transport.submissions.front().packets;
+      check(packets.size() == 2 && packets[0][2] == f.source.address &&
+            packets[0][4] == f.source.address + 128 && packets[1][2] == f.source.address + 128 &&
+            packets[1][4] == f.source.address + 256 && packets[0][6] == type7(0x12, 0) &&
+            packets[1][6] == type7(0x12, 0), "transition retains producer wait and dependent packet order");
+      auto invalid = f.list(); invalid.closed = false;
+      runtime_copy_buffer_resource({&invalid}, {&via}, {&from});
+      barrier.Transition.hResource = {reinterpret_cast<void *>(uintptr_t{1})};
+      record_barriers({&invalid}, 1, &barrier);
+      invalid.closed = true;
+      const D3D12DDI_HCOMMANDLIST rejected[]{{&invalid}};
+      check(execute(f.queue, 1, rejected) == E_INVALIDARG && f.transport.renders == 1 &&
+            f.transport.list_errors == 1, "invalid barrier blocks already-recorded copies from submission");
+   }
+
    {
       Fixture f;
       HeapStorage backing{&f.device, &f.source, true};

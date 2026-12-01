@@ -1,5 +1,6 @@
 /* SPDX-License-Identifier: MIT */
 #include "runtime-copy.h"
+#include "runtime-resource-barriers.h"
 #include "runtime-resource-layout.h"
 #include "runtime-buffer-alias.h"
 #include "runtime-residency.h"
@@ -770,6 +771,7 @@ HRESULT APIENTRY fill_table(D3D12DDI_HADAPTER handle, D3D12DDI_TABLE_TYPE type, 
       table.pfnCopyBufferRegion = runtime_record_copy;
       table.pfnCloseCommandList = runtime_close_list;
       table.pfnResetCommandList = runtime_reset_list;
+      table.pfnResourceBarrier = record_barriers;
 #ifdef DROIDVM_EXPERIMENTAL_COMPUTE
       // The experimental graphics table validates texture handles under the
       // device lock before dispatching to the color-aware callback.
@@ -777,7 +779,6 @@ HRESULT APIENTRY fill_table(D3D12DDI_HADAPTER handle, D3D12DDI_TABLE_TYPE type, 
       table.pfnClearRenderTargetView = record_clear;
       table.pfnCopyTextureRegion = record_color_copy;
       table.pfnResourceCopy = record_resource_copy;
-      table.pfnResourceBarrier = record_barriers;
       table.pfnSetGraphicsRootSignature = set_graphics_root;
       table.pfnOMSetRenderTargets = set_targets;
       table.pfnRsSetViewports = set_viewports;

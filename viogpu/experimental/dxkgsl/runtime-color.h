@@ -1,6 +1,8 @@
 /* SPDX-License-Identifier: MIT */
 #pragma once
 
+#include "runtime-resource-barriers.h"
+
 #include "adreno-compute-packet.h"
 #include "runtime-copy.h"
 #include "runtime-rtv-descriptors.h"
@@ -196,49 +198,6 @@ inline void APIENTRY record_resource_copy(D3D12DDI_HCOMMANDLIST handle, D3D12DDI
    if (buffer) {
       runtime_copy_buffer_resource(handle, dst, src);
       return;
-   }
-}
-
-inline void APIENTRY record_barriers(D3D12DDI_HCOMMANDLIST handle, UINT count,
-                                     const D3D12DDIARG_RESOURCE_BARRIER_0003 *barriers)
-{
-   auto *list = static_cast<RuntimeList *>(handle.pDrvPrivate);
-   if (!list || FAILED(list->status) || !count)
-      return;
-   if (list->closed || !barriers) {
-      list_error(*list, E_INVALIDARG);
-      return;
-   }
-   // These resources keep a single linear layout. Each writing operation
-   // flushes its cache and retires before the following operation executes.
-   for (UINT i = 0; i < count; ++i) {
-      const auto &barrier = barriers[i];
-      if (barrier.Flags) {
-         list_error(*list, DXGI_ERROR_UNSUPPORTED);
-         return;
-      }
-      const Resource *resource;
-      if (barrier.Type == D3D12DDI_RESOURCE_BARRIER_TYPE_TRANSITION) {
-         constexpr UINT supported = D3D12DDI_RESOURCE_STATE_RENDER_TARGET |
-            D3D12DDI_RESOURCE_STATE_UNORDERED_ACCESS | D3D12DDI_RESOURCE_STATE_COPY_DEST |
-            D3D12DDI_RESOURCE_STATE_COPY_SOURCE;
-         const auto &transition = barrier.Transition;
-         resource = static_cast<const Resource *>(transition.hResource.pDrvPrivate);
-         if (!resource || (transition.Subresource && transition.Subresource != UINT32_MAX) ||
-             ((transition.StateBefore | transition.StateAfter) & ~supported)) {
-            list_error(*list, E_INVALIDARG);
-            return;
-         }
-      } else if (barrier.Type == D3D12DDI_RESOURCE_BARRIER_TYPE_UAV) {
-         resource = static_cast<const Resource *>(barrier.UAV.hResource.pDrvPrivate);
-      } else {
-         list_error(*list, DXGI_ERROR_UNSUPPORTED);
-         return;
-      }
-      if (resource && resource->heap->device != list->device) {
-         list_error(*list, E_INVALIDARG);
-         return;
-      }
    }
 }
 

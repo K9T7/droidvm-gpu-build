@@ -90,6 +90,7 @@ def main() -> int:
             ("root-data-contract", [str(HERE / "root-data-contract-test.cpp")], "DxKgslRootDataContract1201.exe"),
             ("heap-contract", [str(HERE / "heap-contract-test.cpp"), *sources], "DxKgslHeapContract1201.exe"),
             ("alias-contract", [str(HERE / "alias-contract-test.cpp"), *sources], "DxKgslAliasContract1201.exe"),
+            ("barrier-contract", [str(HERE / "resource-barrier-contract-test.cpp")], "DxKgslBarrierContract1202.exe"),
             ("copy-batch-contract", [str(HERE / "copy-batch-contract-test.cpp"), *sources],
              "DxKgslCopyBatchContract1201.exe"),
         ]
