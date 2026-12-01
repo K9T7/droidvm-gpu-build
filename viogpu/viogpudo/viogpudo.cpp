@@ -9753,11 +9753,24 @@ NTSTATUS VioGpuAdapter::PublishPresentBlit(_In_ UINT width,
     LARGE_INTEGER frequency = {0};
     const LONGLONG startTicks = KeQueryPerformanceCounter(&frequency).QuadPart;
 
-    for (UINT row = 0; row < height; ++row)
+    /* The UMD emits tightly packed rows whenever the source dimensions match
+     * scanout. Collapse that common case into one copy; retain the row-wise
+     * path for a padded source pitch so the ABI still accepts arbitrary
+     * validated strides. */
+    if (sourcePitch == destinationPitch)
     {
-        RtlCopyMemory(destination + static_cast<SIZE_T>(row) * destinationPitch,
-                      payload + static_cast<SIZE_T>(row) * sourcePitch,
-                      copyBytes);
+        RtlCopyMemory(destination,
+                      payload,
+                      static_cast<SIZE_T>(copyBytes) * height);
+    }
+    else
+    {
+        for (UINT row = 0; row < height; ++row)
+        {
+            RtlCopyMemory(destination + static_cast<SIZE_T>(row) * destinationPitch,
+                          payload + static_cast<SIZE_T>(row) * sourcePitch,
+                          copyBytes);
+        }
     }
 
     /* Re-assert the scanout on every published frame.  Caching the binding and
