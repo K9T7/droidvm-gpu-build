@@ -1,0 +1,213 @@
+{
+  "schema": 1,
+  "prototype": {
+    "milestone": "allocator-r0-3b403842",
+    "source_files": [
+      {
+        "file": "adapter.cpp",
+        "sha256": "6e6918a172f5d9dcf68a6dd1c175a82c6344d361d9a848687103368ea9e977e2",
+        "allocator_r0_build_manifest_match": true
+      },
+      {
+        "file": "adreno-buffer-copy.h",
+        "sha256": "89bb152d8dfb468aad225292710dc28804d63c6b4e5914e51537ead9d86390f1",
+        "allocator_r0_build_manifest_match": true
+      },
+      {
+        "file": "adreno-compute-packet.cpp",
+        "sha256": "dd784e3aaee39d5cfa431aae9268d8bdfe6f45bf8f1536ec4a4614e785200f36",
+        "allocator_r0_build_manifest_match": true
+      },
+      {
+        "file": "adreno-compute-packet.h",
+        "sha256": "083859bee1a460e0577546252cbab29457e8da386fee2667147e999722855f0f",
+        "allocator_r0_build_manifest_match": true
+      },
+      {
+        "file": "color-probe.inc",
+        "sha256": "33efbcce7303fac0f80c2636dd5c52de3a1694228882b3e80eaca621f7a25d88",
+        "allocator_r0_build_manifest_match": true
+      },
+      {
+        "file": "compute-probe.inc",
+        "sha256": "a155caf46f93d184dae1df1385342e468556d85e978e17b09a88f9e71b128d96",
+        "allocator_r0_build_manifest_match": false
+      },
+      {
+        "file": "copy-probe.inc",
+        "sha256": "f5094b752e879ef3ebc3b7989364be35a6f589a5791a9131163a8e41402d429c",
+        "allocator_r0_build_manifest_match": false
+      },
+      {
+        "file": "dxbc-compute.cpp",
+        "sha256": "c37f9dea6f082d8f0d5e558225a8969e34ffc25e2d311662313cb834a00e4709",
+        "allocator_r0_build_manifest_match": true
+      },
+      {
+        "file": "dxbc-compute.h",
+        "sha256": "3a9bd54ae8e3a6e0e76f1719f7f0e35357fa3d486841c64f0b0a9dc9e18e23fb",
+        "allocator_r0_build_manifest_match": true
+      },
+      {
+        "file": "rtv-descriptor-contract-test.cpp",
+        "sha256": "4126d59b82deaac24590236b19350bf177001f76d923449717453788f76222af",
+        "allocator_r0_build_manifest_match": true
+      },
+      {
+        "file": "runtime-color.h",
+        "sha256": "b4abd908463520b847bb705bef6fe14e06a4e20b1f0af3e82ae3d6bcf327cb70",
+        "allocator_r0_build_manifest_match": true
+      },
+      {
+        "file": "runtime-compute.h",
+        "sha256": "507e79df4f235d5f3a15386ebc1cac0e06acf8ba2ca5308ebc4c90c73ce608b8",
+        "allocator_r0_build_manifest_match": true
+      },
+      {
+        "file": "runtime-context.h",
+        "sha256": "12093fb95498b2f9e9b6ddf0305b3f320234a42b6775cc04a1d4b02936eea621",
+        "allocator_r0_build_manifest_match": true
+      },
+      {
+        "file": "runtime-copy.h",
+        "sha256": "839c0e045f89b16e14579fc571783c4a59274fc9f0f6f470c333d8c9eea6dbce",
+        "allocator_r0_build_manifest_match": true
+      },
+      {
+        "file": "runtime-graphics-shader.h",
+        "sha256": "9615d3385f66874404e1b239065570649efb051740876c2417f05182f4f622b7",
+        "allocator_r0_build_manifest_match": true
+      },
+      {
+        "file": "runtime-graphics-state.h",
+        "sha256": "37280072c5d2b664a82a2cb49be563928af6bf5aab4f492fbcc5cba24268ab4d",
+        "allocator_r0_build_manifest_match": true
+      },
+      {
+        "file": "runtime-memory.h",
+        "sha256": "fc7f26a3f4fafdd42bff8326734027213441a39c4c6c0ddf721f5737c983393b",
+        "allocator_r0_build_manifest_match": true
+      },
+      {
+        "file": "runtime-operations.h",
+        "sha256": "40ae9d09f79fb9e3b1a4154cc1319a130d1ab0377a1a3c8eb6422766e45eac47",
+        "allocator_r0_build_manifest_match": true
+      },
+      {
+        "file": "runtime-queue-probe.cpp",
+        "sha256": "865aef038db4f5db1d6aaec80f3f9601adb781b88e6b7c82d1bed43fea6a26b1",
+        "allocator_r0_build_manifest_match": true
+      },
+      {
+        "file": "runtime-residency.h",
+        "sha256": "7cf3b3f3f944706114994074f8053e9db90840839f3b6fcac26366fbf6647883",
+        "allocator_r0_build_manifest_match": true
+      },
+      {
+        "file": "runtime-resource-layout.h",
+        "sha256": "4d2ace89ca6e3d2c5ff30f250463825508a5e52cbd6f843de9426cec2f778b3c",
+        "allocator_r0_build_manifest_match": true
+      },
+      {
+        "file": "runtime-rtv-descriptors.h",
+        "sha256": "83cf799aed6bff05a66eae90088c20280315a22dd3d9ee0c00298827ff0408ce",
+        "allocator_r0_build_manifest_match": true
+      },
+      {
+        "file": "shader-compiler-probe.c",
+        "sha256": "fdc88e1e5391750489e70f36a2a3054d68d3b8c03a627a627bf055d84f731789",
+        "allocator_r0_build_manifest_match": false
+      },
+      {
+        "file": "shader-probe.comp",
+        "sha256": "b602a6ff0f0e28936226ba5610794f5d14ca9bed9c829112fe12049a5b5c5e70",
+        "allocator_r0_build_manifest_match": false
+      },
+      {
+        "file": "wddm-copy-command.h",
+        "sha256": "ad91904cd4fb7d142e357ba32d7efe370e6940a91ea17eb95cf91d51e17fb6d7",
+        "allocator_r0_build_manifest_match": true
+      },
+      {
+        "file": "wddm-copy-queue.h",
+        "sha256": "e3b9494da65a416bf9fa34dc387db3ade0b9b893386b6ce99465b77193ce312c",
+        "allocator_r0_build_manifest_match": true
+      }
+    ]
+  },
+  "transport": {
+    "repository": "https://github.com/sunflower2333/mesa",
+    "commit": "b36366b53c17cc55c84df7b756b45fb6e4e4e8fa",
+    "commit_url": "https://github.com/sunflower2333/mesa/commit/b36366b53c17cc55c84df7b756b45fb6e4e4e8fa",
+    "files": [
+      {
+        "file": "transport/tu_knl_wddm.cc",
+        "upstream_path": "src/freedreno/vulkan/tu_knl_wddm.cc",
+        "sha256": "1730daf13fa8bada7bdba79c1adf0b703c813ea3f4cb232aa4d0691b05f91c48"
+      },
+      {
+        "file": "transport/tu_knl_wddm.h",
+        "upstream_path": "src/freedreno/vulkan/tu_knl_wddm.h",
+        "sha256": "7824413232e3f427cc0230e4a4b6caf58e7964998533484eb1b525f4957be23a"
+      },
+      {
+        "file": "transport/tu_wddm_abi.h",
+        "upstream_path": "src/freedreno/vulkan/tu_wddm_abi.h",
+        "sha256": "0c2440caf2c9c4e3c6d401a5c346ae22d7c4fc77e787a352f6b88f4367d6293c"
+      },
+      {
+        "file": "transport/tu_wddm_dispatch.cc",
+        "upstream_path": "src/freedreno/vulkan/tu_wddm_dispatch.cc",
+        "sha256": "4bd22949d9d4e272739fa17fde79bede468edafe2641cb7252402f33831bd8a9"
+      },
+      {
+        "file": "transport/tu_wddm_dispatch.h",
+        "upstream_path": "src/freedreno/vulkan/tu_wddm_dispatch.h",
+        "sha256": "90d194143b7f23e577954f804e71cdfde5a9c40f16ce77b87945721483711c4e"
+      },
+      {
+        "file": "transport/tu_wddm_lifetime.h",
+        "upstream_path": "src/freedreno/vulkan/tu_wddm_lifetime.h",
+        "sha256": "573e3ed92a4b493a5af0b3f4e4f5e36c0152499c2cb784cd0a539b3ab5df729c"
+      },
+      {
+        "file": "transport/tu_wddm_residency.h",
+        "upstream_path": "src/freedreno/vulkan/tu_wddm_residency.h",
+        "sha256": "0411fae00a88f629fbebdc4552058473d0b0064d8f147bfdb9161e41851b6e82"
+      }
+    ],
+    "profile": "standalone; TU_HAS_WDDM is not defined; Vulkan-only portion is excluded"
+  },
+  "wdk": {
+    "header": "d3d12umddi.h",
+    "sha256": "d338e00bbd079cfed42434b5bd8cb9c658238cfe22747fb7d3b7cff3a3cabc28",
+    "headers": {
+      "wdkum/d3d12umddi.h": "d338e00bbd079cfed42434b5bd8cb9c658238cfe22747fb7d3b7cff3a3cabc28",
+      "wdkum/d3d10umddi.h": "61899403d94840fab282dbb7da6faf234e2954bbdb47e3455f0f0572eb4e723a",
+      "wdkum/d3dumddi.h": "099fad9e7e4faff6f7699ecd331edf4ff783396b2714280e219593bee3fb422c",
+      "shared/d3dkmthk.h": "e7df81476816d5112cd8c73be18dbaf9924c3af4af352ea2650b48dfc23ba40d",
+      "shared/d3dukmdt.h": "d1c43d619589c2eb3f47877bba6d48735c7f26644fed44a5bb682f9e591eb33f",
+      "shared/d3dkmdt.h": "bbb7b4314f5bc78d71db54b2821007cf82b85deee59d4f258e60d940c52e422e"
+    }
+  },
+  "compiler": {
+    "family": "LLVM-MinGW",
+    "validated_version": "23.1.3",
+    "validated_release": "20261006-ucrt",
+    "target": "aarch64-w64-mingw32"
+  },
+  "graphics_compiler": {
+    "repository": "https://github.com/sunflower2333/mesa",
+    "source_commit": "3e50dd4ba4f941fcb4ddeb91d0cbd688cabfdb4a",
+    "ir3_tree": "06ac9bbe485a005c8d208de18cf07ec4db7b98b5",
+    "compiler_tree": "2564b70f498267078d8715cd04ffb1bbc3968ece",
+    "status": "source snapshot only; validated build used additional unpublished Windows provider configuration; not required by copy target"
+  },
+  "dxbc_compiler": {
+    "repository": "https://github.com/sunflower2333/vkd3d-proton",
+    "source_commit": "d00db1ad837bbd3e673268f4d2b278c4e3520308",
+    "subdirectory": "subprojects/dxil-spirv/subprojects/dxbc-spirv",
+    "tree": "017be78c1f6782e22b90dd746578949ba9643d82",
+    "status": "source snapshot provenance; not required by copy target"
+  }
+}
