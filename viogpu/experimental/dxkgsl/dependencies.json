@@ -5,7 +5,7 @@
     "source_files": [
       {
         "file": "adapter.cpp",
-        "sha256": "f2232584afd3994a7f222335b0842773e13da078383188238e4ae4d951823e89",
+        "sha256": "6b5441696548704ec4295bbe402c45e0af3aeac39ca1a899f9f8ad478e82a318",
         "allocator_r0_build_manifest_match": false,
         "heap_only_base_sha256": "6e6918a172f5d9dcf68a6dd1c175a82c6344d361d9a848687103368ea9e977e2"
       },
@@ -56,7 +56,7 @@
       },
       {
         "file": "runtime-color.h",
-        "sha256": "cfb5c967ac755ce270d47c67784b56fd39414e4f543bc507d02621933206af6e",
+        "sha256": "840bd552f803b49427cc2075a469ec9b6ffba82f3be12957414500909bfe3b41",
         "allocator_r0_build_manifest_match": false
       },
       {
@@ -98,7 +98,7 @@
       },
       {
         "file": "runtime-queue-probe.cpp",
-        "sha256": "79936520ee07b75cd95b6b43f13af8da56b897f7c4779b4ca4ea1b91c3c3ff86",
+        "sha256": "96c80f2b65b52e4077ffae02d3418f4b17d99e3ad96e5e3b83703a60eccbc302",
         "allocator_r0_build_manifest_match": false,
         "heap_only_base_sha256": "865aef038db4f5db1d6aaec80f3f9601adb781b88e6b7c82d1bed43fea6a26b1"
       },
@@ -156,7 +156,7 @@
       },
       {
         "file": "buffer-alias-probe.inc",
-        "sha256": "c0a72a06578bf6ac1f7290d718359806223da90c55166ed9644e477476da4a49",
+        "sha256": "67263e91ad3f5174b719fa55100b3571914b0f251be494e6b3c99a4d7620d852",
         "allocator_r0_build_manifest_match": false
       },
       {
@@ -176,13 +176,28 @@
       },
       {
         "file": "copy-batch-contract-test.cpp",
-        "sha256": "2daa19b46b4a1c8b70fc438087712519d1f8946ba6eabd1ce8749a4b6e9afdcf",
+        "sha256": "f5f06cfa37264354e7590f3466614938723f637d217ca8ffe3350821ffe47910",
         "allocator_r0_build_manifest_match": false
       },
       {
         "file": "root-data-contract-test.cpp",
         "allocator_r0_build_manifest_match": false,
         "sha256": "07a139c401fdbe16db8dce1016c136549ae7a9affd36dcdc4e3f915c278db955"
+      },
+      {
+        "file": "runtime-resource-barriers.h",
+        "allocator_r0_build_manifest_match": false,
+        "sha256": "e2e9effa22e9ce153885f94631924e64934b8601700ebf8ae2c024456c692528"
+      },
+      {
+        "file": "resource-barrier-contract-test.cpp",
+        "allocator_r0_build_manifest_match": false,
+        "sha256": "5a8895c6a0970af61367d3ec44ee22789873e2cafa16a80ed4330e5bf1b07b30"
+      },
+      {
+        "file": "build-host-barrier-checks.py",
+        "allocator_r0_build_manifest_match": false,
+        "sha256": "27752e37a3feefc0241326353d6a95d8a34a3d2d76becd9e9b023bc02f168e55"
       }
     ]
   },

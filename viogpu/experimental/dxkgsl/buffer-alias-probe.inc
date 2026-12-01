@@ -11,6 +11,9 @@ bool buffer_alias_and_read(Runtime &runtime, D3D12DDI_HDEVICE device,
    constexpr UINT source_offsets[]{128, 2048}, destination_offsets[]{256, 2304}, lengths[]{1024, 512};
    constexpr uint32_t guard = 0x6dcaf035;
    const bool shared = runtime.shared_alias_copy;
+   const bool barriers = runtime.barrier_alias_copy;
+   if (barriers && !commands.pfnResourceBarrier)
+      return false;
    const auto pattern = [](UINT index) { return 0x195ab307u ^ (index * 0x9e3779b9u); };
    if (!core.pfnCheckResourceVirtualAddress || !core.pfnCheckExistingResourceAllocationInfo ||
        !core.pfnCheckSubresourceInfo || !core.pfnCheckResourceAllocationHandle)
@@ -161,6 +164,22 @@ bool buffer_alias_and_read(Runtime &runtime, D3D12DDI_HDEVICE device,
       lists[created_lists++] = list.hDrvCommandList;
       if (shared) {
          commands.pfnResourceCopy(list.hDrvCommandList, {prefix.data()}, {aliases[1].data()});
+         if (barriers) {
+            D3D12DDIARG_RESOURCE_BARRIER_0003 transition{};
+            transition.Type = D3D12DDI_RESOURCE_BARRIER_TYPE_TRANSITION;
+            transition.Transition = {{prefix.data()}, UINT32_MAX,
+               D3D12DDI_RESOURCE_STATE_COPY_DEST, D3D12DDI_RESOURCE_STATE_COPY_SOURCE};
+            commands.pfnResourceBarrier(list.hDrvCommandList, 1, &transition);
+            for (UINT i = 0; i < 2; ++i) {
+               const D3D12DDIARG_BUFFER_PLACEMENT from{{{{prefix.data()}, source_offsets[i]}}};
+               const D3D12DDIARG_BUFFER_PLACEMENT to{{{{aliases[3].data()}, destination_offsets[i]}}};
+               commands.pfnCopyBufferRegion(list.hDrvCommandList, to, from, lengths[i]);
+            }
+            transition.Transition.Subresource = 0;
+            transition.Transition.StateBefore = D3D12DDI_RESOURCE_STATE_COPY_SOURCE;
+            transition.Transition.StateAfter = D3D12DDI_RESOURCE_STATE_COPY_DEST;
+            commands.pfnResourceBarrier(list.hDrvCommandList, 1, &transition);
+         }
       } else {
          for (UINT i = index * copies_per_list; i < (index + 1) * copies_per_list; ++i) {
             const D3D12DDIARG_BUFFER_PLACEMENT from{{{{aliases[1].data()}, source_offsets[i]}}};
@@ -171,14 +190,17 @@ bool buffer_alias_and_read(Runtime &runtime, D3D12DDI_HDEVICE device,
       commands.pfnCloseCommandList(list.hDrvCommandList);
    }
    const bool list_created = created_lists == list_count;
+   const UINT expected_submissions = barriers ? 2u : 1u;
+   const UINT expected_last_packets = shared && !barriers ? 1u : 2u;
+   const UINT expected_notifications = runtime.use_events ? expected_submissions : 0u;
    bool copied = false, exact = false;
    UINT mismatch_count = 0;
    if (list_created) {
       if (!runtime.errors)
          queue_funcs.pfnExecuteCommandLists(queue_request.hDrvCommandQueue, list_count, lists);
-      copied = !runtime.errors && queue.rendered == 1 && queue.retired == 1 &&
-         queue.last_indirect_bytes == (shared ? 1 : 2) * sizeof(droidvm::adreno::BufferCopyPacket) &&
-         queue.notifications == (runtime.use_events ? 1u : 0u) &&
+      copied = !runtime.errors && queue.rendered == expected_submissions && queue.retired == expected_submissions &&
+         queue.last_indirect_bytes == expected_last_packets * sizeof(droidvm::adreno::BufferCopyPacket) &&
+         queue.notifications == expected_notifications &&
          queue.native.ContextId == runtime.owner.native.ContextId;
       exact = copied;
       // The parents and their heap handles are gone. Query actual retained BOs
@@ -195,7 +217,7 @@ bool buffer_alias_and_read(Runtime &runtime, D3D12DDI_HDEVICE device,
                uint32_t expected = allocation_index ? guard : pattern(word);
                if (shared && !allocation_index && byte < logical_bytes)
                   expected = pattern((capture_offset + byte) / 4);
-               if (!shared && allocation_index)
+               if ((!shared || barriers) && allocation_index)
                   for (UINT i = 0; i < 2; ++i)
                      if (byte >= capture_offset + destination_offsets[i] &&
                          byte - (capture_offset + destination_offsets[i]) < lengths[i])
@@ -232,6 +254,13 @@ bool buffer_alias_and_read(Runtime &runtime, D3D12DDI_HDEVICE device,
          core.pfnDestroyHeapAndResource(device, {heaps[i].data()}, {parents[i].data()});
    pass = pass && parents_retired && list_created && copied && exact && queue_closed &&
       runtime.allocated == 3 && runtime.released == 3 && runtime.resources.empty() && !runtime.errors;
+   if (barriers) {
+      std::printf("Alias barriers=2 dependent_copy_bytes=1536 backing_bytes_checked=%u mismatches=%u "
+                  "rendered=%u retired=%u parent_before_submit=%u queue_cleanup=%u pass=%u\n",
+                  2 * backing_bytes, mismatch_count, queue.rendered, queue.retired,
+                  parents_retired, queue_closed, pass);
+      return pass;
+   }
    if (shared) {
       std::printf("Shared allocation GPU copy bytes=%u backing_bytes_checked=%u mismatches=%u "
                   "rendered=%u retired=%u parent_before_submit=%u queue_cleanup=%u pass=%u\n",

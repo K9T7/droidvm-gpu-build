@@ -52,6 +52,7 @@ struct Runtime {
    bool buffer_alias = false;
    bool split_alias_copies = false;
    bool shared_alias_copy = false;
+   bool barrier_alias_copy = false;
    bool use_events = true;
    bool measure = false;
    bool small_grid = false;
@@ -78,6 +79,7 @@ struct Probe {
    bool buffer_alias = false;
    bool split_alias_copies = false;
    bool shared_alias_copy = false;
+   bool barrier_alias_copy = false;
    bool use_events = true;
    bool measure = false;
    bool small_grid = false;
@@ -1205,6 +1207,7 @@ bool test_adapter(const tu_wddm_adapter_info *identity, void *opaque)
    runtime.buffer_alias = probe.buffer_alias;
    runtime.split_alias_copies = probe.split_alias_copies;
    runtime.shared_alias_copy = probe.shared_alias_copy;
+   runtime.barrier_alias_copy = probe.barrier_alias_copy;
    runtime.use_events = probe.use_events;
    runtime.measure = probe.measure;
    runtime.small_grid = probe.small_grid;
@@ -1254,6 +1257,8 @@ int main(int argc, char **argv)
          probe.buffer_alias = probe.split_alias_copies = true;
       if (!std::strcmp(argv[i], "--buffer-alias-shared"))
          probe.buffer_alias = probe.shared_alias_copy = true;
+      if (!std::strcmp(argv[i], "--buffer-alias-barriers"))
+         probe.buffer_alias = probe.shared_alias_copy = probe.barrier_alias_copy = true;
       if (!std::strcmp(argv[i], "--heap-only"))
          probe.heap_only = true;
       if (!std::strcmp(argv[i], "--poll"))
