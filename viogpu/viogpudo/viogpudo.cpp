@@ -553,7 +553,30 @@ NTSTATUS VioGpuDod::StartDevice(_In_ DXGK_START_INFO *pDxgkStartInfo,
     }
 
     VIOGPU_RECORD_NATIVE_START(this, VioGpuNativeStartHardwareInformation, STATUS_PENDING, VioGpuNativeStartDetailNone);
-    Status = SetRegisterInfo(m_pHWDevice->GetInstanceId(), 0);
+    /* HardwareInformation.MemorySize is a legacy registry value consumed by
+     * Win32_VideoController.AdapterRAM.  The guest cannot see crosvm's
+     * host-side gpu-guest pool quota, but it can see the VirtIO shared-memory
+     * BAR that backs blob mappings.  Report that negotiated BAR capacity
+     * rather than an invented constant.  Keep the old zero value when the
+     * capability is absent; saturate the legacy REG_DWORD value instead of
+     * wrapping if a future BAR is larger than 4 GiB. */
+    DWORD memorySize = 0;
+    UINT hostVisibleBar = MAXUINT;
+    ULONGLONG hostVisibleOffset = 0;
+    ULONGLONG hostVisibleSize = 0;
+    if (m_pHWDevice->GetPciResources()->QueryHostVisibleRegion(&hostVisibleBar,
+                                                                &hostVisibleOffset,
+                                                                &hostVisibleSize) &&
+        hostVisibleSize != 0)
+    {
+        memorySize = hostVisibleSize > MAXULONG ? MAXULONG : static_cast<DWORD>(hostVisibleSize);
+        DbgPrintEx(DPFLTR_DEFAULT_ID,
+                   DPFLTR_INFO_LEVEL,
+                   "viogpu StartDevice: reporting host-visible BAR %u size=%I64u bytes as MemorySize\n",
+                   hostVisibleBar,
+                   hostVisibleSize);
+    }
+    Status = SetRegisterInfo(m_pHWDevice->GetInstanceId(), memorySize);
     if (!NT_SUCCESS(Status))
     {
         DbgPrintEx(DPFLTR_DEFAULT_ID,
