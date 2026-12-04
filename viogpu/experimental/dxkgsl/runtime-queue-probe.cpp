@@ -61,6 +61,7 @@ struct Runtime {
    bool descriptor_table = false;
    unsigned root_data_mode = 0;
    bool repeat_dispatch = false;
+   bool direct_dispatch = false;
    bool color_clear = false;
    bool graphics_shader = false;
    bool graphics_draw = false;
@@ -88,6 +89,7 @@ struct Probe {
    bool descriptor_table = false;
    unsigned root_data_mode = 0;
    bool repeat_dispatch = false;
+   bool direct_dispatch = false;
    bool color_clear = false;
    bool graphics_shader = false;
    bool graphics_draw = false;
@@ -581,7 +583,7 @@ bool compute_and_read(Runtime &runtime, D3D12DDI_HDEVICE device, const D3D12DDI_
 
    Queue physical{&runtime};
    D3D12DDIARG_CREATECOMMANDQUEUE_0001 queue{};
-   queue.QueueFlags = D3D12DDI_COMMAND_QUEUE_FLAG_COMPUTE;
+   queue.QueueFlags = runtime.direct_dispatch ? D3D12DDI_COMMAND_QUEUE_FLAG_3D : D3D12DDI_COMMAND_QUEUE_FLAG_COMPUTE;
    queue.hRTCommandQueue = {&physical};
    auto queue_slot = storage(core.pfnCalcPrivateCommandQueueSize(device, &queue));
    queue.hDrvCommandQueue = {queue_slot.data()};
@@ -810,6 +812,7 @@ bool compute_and_read(Runtime &runtime, D3D12DDI_HDEVICE device, const D3D12DDI_
    std::printf("Dispatch fixture grid=%ux%ux%u variant=%u bounded=%u root_data=%u\n",
       runtime.root_data_mode ? 1u : 2u, runtime.root_data_mode ? 1u : 3u,
       depth, runtime.variant_shader, runtime.bounded_view, runtime.root_data_mode);
+   std::printf("Dispatch queue flags=%u direct=%u\n", static_cast<unsigned>(queue.QueueFlags), runtime.direct_dispatch);
    return passed;
 }
 #endif
@@ -1216,6 +1219,7 @@ bool test_adapter(const tu_wddm_adapter_info *identity, void *opaque)
    runtime.descriptor_table = probe.descriptor_table;
    runtime.root_data_mode = probe.root_data_mode;
    runtime.repeat_dispatch = probe.repeat_dispatch;
+   runtime.direct_dispatch = probe.direct_dispatch;
    runtime.color_clear = probe.color_clear;
    runtime.graphics_shader = probe.graphics_shader;
    runtime.graphics_draw = probe.graphics_draw;
@@ -1283,6 +1287,8 @@ int main(int argc, char **argv)
          probe.bounded_view = true;
       if (!std::strcmp(argv[i], "--compute-repeat"))
          probe.repeat_dispatch = true;
+      if (!std::strcmp(argv[i], "--compute-direct"))
+         probe.direct_dispatch = true;
       if (!std::strcmp(argv[i], "--color-clear"))
          probe.color_clear = true;
       if (!std::strcmp(argv[i], "--graphics-shader"))

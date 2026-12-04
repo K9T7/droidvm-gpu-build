@@ -61,7 +61,7 @@
       },
       {
         "file": "runtime-compute.h",
-        "sha256": "f553353ed741c03efa76ab0188b9d986dee9f5b9a74a156426b28ca41edc60a0",
+        "sha256": "e4c92afd1d41a0cab1cea7d3249ddd7e7f74dff58dce03486ac2edc88c4ca9fc",
         "allocator_r0_build_manifest_match": false
       },
       {
@@ -98,7 +98,7 @@
       },
       {
         "file": "runtime-queue-probe.cpp",
-        "sha256": "96c80f2b65b52e4077ffae02d3418f4b17d99e3ad96e5e3b83703a60eccbc302",
+        "sha256": "293788be3d768113442b8ad9a471ec94328ffe2f88badf8ceff8e22aaf49fdee",
         "allocator_r0_build_manifest_match": false,
         "heap_only_base_sha256": "865aef038db4f5db1d6aaec80f3f9601adb781b88e6b7c82d1bed43fea6a26b1"
       },
@@ -172,7 +172,7 @@
       {
         "file": "buffer-descriptor-contract-test.cpp",
         "allocator_r0_build_manifest_match": false,
-        "sha256": "deb748c83be3cc86fde6f4a4615d51c81937c634333e98dae0a7f87b976e82b2"
+        "sha256": "533ea4f7246710042670a5e7bf778e195aa8ba7468d8ab3bf7d9ee76b7742587"
       },
       {
         "file": "copy-batch-contract-test.cpp",
@@ -198,6 +198,16 @@
         "file": "build-host-barrier-checks.py",
         "allocator_r0_build_manifest_match": false,
         "sha256": "27752e37a3feefc0241326353d6a95d8a34a3d2d76becd9e9b023bc02f168e55"
+      },
+      {
+        "file": "build-host-operation-checks.py",
+        "allocator_r0_build_manifest_match": false,
+        "sha256": "b64a985d9af9bf981bc0aa887f3a842630d01fd5ec4f71d7f713c452c066cb7c"
+      },
+      {
+        "file": "direct-dispatch-contract-test.cpp",
+        "allocator_r0_build_manifest_match": false,
+        "sha256": "01e029964ce49bf74bbbc654b53a48a4e17786a46ced6a131a83b2baad6bd494"
       }
     ]
   },

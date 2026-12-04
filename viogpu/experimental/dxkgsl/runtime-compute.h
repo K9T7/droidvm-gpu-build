@@ -391,7 +391,8 @@ inline void APIENTRY record_dispatch(D3D12DDI_HCOMMANDLIST handle, UINT x, UINT 
       return;
    const auto *pipeline = static_cast<const RuntimePipeline *>(list->pipeline);
    if (list->closed || !pipeline || !pipeline->spirv || pipeline->root != list->compute_root || (!list->compute_output && !list->compute_table) ||
-       list->flags != D3D12DDI_COMMAND_QUEUE_FLAG_COMPUTE || x > 65535 || y > 65535 || z > 65535) {
+       (list->flags != D3D12DDI_COMMAND_QUEUE_FLAG_COMPUTE &&
+        list->flags != D3D12DDI_COMMAND_QUEUE_FLAG_3D) || x > 65535 || y > 65535 || z > 65535) {
       list_error(*list, E_INVALIDARG);
       return;
    }

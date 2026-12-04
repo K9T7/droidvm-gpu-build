@@ -201,6 +201,33 @@ int main()
    const auto *direct_dispatch = std::get_if<RecordedDispatch>(&list.operations.back());
    check(!list_errors && direct_dispatch && direct_dispatch->bytes == 4096 - 256 &&
          direct_dispatch->address == allocation.address + 256, "direct root UAV baseline keeps resource bounds");
+   for (auto flags : {D3D12DDI_COMMAND_QUEUE_FLAG_COMPUTE, D3D12DDI_COMMAND_QUEUE_FLAG_3D,
+                     D3D12DDI_COMMAND_QUEUE_FLAG_COPY, static_cast<D3D12DDI_COMMAND_QUEUE_FLAGS>(3)}) {
+      for (bool use_table : {false, true}) {
+         RuntimeList candidate{&device, {}, flags, {}, 0, {}, {}};
+         const D3D12DDI_HCOMMANDLIST command{&candidate};
+         set_compute_root(command, use_table ? root_handle : D3D12DDI_HROOTSIGNATURE{&direct_root});
+         set_compute_pipeline(command, {use_table ? &pipeline : &direct_pipeline});
+         if (use_table) {
+            set_descriptor_heaps(command, 1, &shader_heap);
+            set_compute_table(command, 0, table);
+         } else {
+            set_compute_uav(command, 0, allocation.address + 256);
+         }
+         const auto previous = list_errors;
+         record_dispatch(command, 2, 3, 2);
+         const bool supported = flags == D3D12DDI_COMMAND_QUEUE_FLAG_COMPUTE ||
+                                flags == D3D12DDI_COMMAND_QUEUE_FLAG_3D;
+         const auto *entry = candidate.operations.empty() ? nullptr :
+            std::get_if<RecordedDispatch>(&candidate.operations.back());
+         check(supported ? candidate.status == S_OK && list_errors == previous && entry &&
+                           entry->address == allocation.address + 256 &&
+                           entry->bytes == (use_table ? 24 : 4096 - 256) :
+                           candidate.status == E_INVALIDARG && list_errors == previous + 1 &&
+                           candidate.operations.empty(),
+               "compute and direct dispatch preserve bounds; copy and unknown queues reject atomically");
+      }
+   }
    set_compute_root(list_handle, root_handle);
    set_compute_pipeline(list_handle, {&pipeline});
    check(!list.compute_table && !list.compute_output, "root signature switch invalidates both arguments");

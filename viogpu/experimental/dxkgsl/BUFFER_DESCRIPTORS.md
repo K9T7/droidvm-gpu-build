@@ -56,8 +56,8 @@ python3 viogpu/experimental/dxkgsl/build.py \
 
 The added `DxKgslBufferDescriptorContract1201.exe` uses real WDK declarations
 and exact callback typedef assertions. It performs no KMT or GPU operation.
-Its expected result is 45 checks, zero failures, 17 controlled device errors
-and eight controlled command-list errors. The same assertions run locally
+Its expected result is 53 checks, zero failures, 17 controlled device errors
+and twelve controlled command-list errors. The same assertions run locally
 against exact production descriptor and recording bodies with explicit Linux
 platform types and WDK declarations extracted from the installed header:
 
@@ -101,3 +101,31 @@ while limiting the view to six words; a 2x3x2 dispatch must change exactly those
 six and preserve every remaining word. `--compute-repeat` exercises twelve
 cached executions. The descriptor-table variants await Windows and KGSL
 execution.
+
+## Compute on a direct queue
+
+The native compute recorder accepts both COMPUTE and DIRECT/3D command lists.
+COPY lists and combined queue-type flags remain rejected before an operation
+is appended. Root UAV and descriptor-table output keep the same byte bounds
+on either supported list type. Add `--compute-direct` to an existing guarded
+compute probe invocation to select a matching DIRECT queue, allocator and list;
+it combines with the descriptor, root-data, bounded-view and replay modes.
+This probe variant has no Windows/KGSL execution receipt yet.
+
+The host ordering check reuses the WDK descriptor fixture and extracts the exact
+recording, copy batching and mixed-operation scheduler bodies. Its modeled
+transport checks copy -> dispatch -> copy order, every input/output/readback
+word including guards, list replay, and failure propagation:
+
+```sh
+python3 viogpu/experimental/dxkgsl/build-host-operation-checks.py \
+  --wdk-header /path/to/wdk/include/wdkum/d3d12umddi.h \
+  --output /path/to/new/output
+```
+
+Release and ASan/UBSan passed 51 ordering checks. Three generated-source
+mutations that refuse DIRECT, dispatch before the producer copy, or omit the
+trailing copy each fail their intended assertion. The descriptor fixture passes
+53 checks with its three earlier negative controls. Shader execution and KMT
+are modeled in the ordering fixture; this proves the host scheduler contract
+and does not establish GPU ordering or public D3D12 runtime admission.
