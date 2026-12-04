@@ -1,6 +1,13 @@
 #include "wddmddi.h"
 #include "../shared/viogpu_adapter_identity.h"
 
+/* Present probes scan guest memory and write diagnostic registry values. Keep
+ * them opt-in so the production hot path retains pixels, ownership and Host
+ * synchronization without paying telemetry reads on every present. */
+#ifndef VIOGPU_WDDM_PRESENT_PROBES
+#define VIOGPU_WDDM_PRESENT_PROBES 0
+#endif
+
 #include "../common/baseobj.h"
 #include "../viogpudo/viogpudo.h"
 
@@ -3513,7 +3520,7 @@ NTSTATUS ExecutePresentTransaction(VIOGPU_WDDM_PRESENT_TRANSACTION *transaction,
         {
             PUCHAR sourceBase = static_cast<PUCHAR>(source->ApertureAddress);
             PUCHAR destinationBase = static_cast<PUCHAR>(destination->ApertureAddress);
-#if defined(VIOGPU_NATIVE_CONTEXT)
+#if defined(VIOGPU_NATIVE_CONTEXT) && VIOGPU_WDDM_PRESENT_PROBES
             /* The one-shot copy probe saw a standard source with zero pixels.
              * DWM's steady-state source may be a native guest-alloc blob whose
              * shared pages should already carry the frame, or a standard 2D
@@ -3562,7 +3569,9 @@ NTSTATUS ExecutePresentTransaction(VIOGPU_WDDM_PRESENT_TRANSACTION *transaction,
             }
             KeMemoryBarrier();
             KeFlushIoBuffers(destination->ApertureMdl, FALSE, TRUE);
+#if VIOGPU_WDDM_PRESENT_PROBES
             ProbePresentCopy(transaction, &copyProbe);
+#endif
         }
     }
 
