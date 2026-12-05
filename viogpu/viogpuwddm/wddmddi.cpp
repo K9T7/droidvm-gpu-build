@@ -1,6 +1,13 @@
 #include "wddmddi.h"
 #include "../shared/viogpu_adapter_identity.h"
 
+/* Present probes scan guest memory and write diagnostic registry values. Keep
+ * them opt-in so the production hot path retains pixels, ownership and Host
+ * synchronization without paying telemetry reads on every present. */
+#ifndef VIOGPU_WDDM_PRESENT_PROBES
+#define VIOGPU_WDDM_PRESENT_PROBES 0
+#endif
+
 #include "../common/baseobj.h"
 #include "../viogpudo/viogpudo.h"
 
@@ -3513,7 +3520,7 @@ NTSTATUS ExecutePresentTransaction(VIOGPU_WDDM_PRESENT_TRANSACTION *transaction,
         {
             PUCHAR sourceBase = static_cast<PUCHAR>(source->ApertureAddress);
             PUCHAR destinationBase = static_cast<PUCHAR>(destination->ApertureAddress);
-#if defined(VIOGPU_NATIVE_CONTEXT)
+#if defined(VIOGPU_NATIVE_CONTEXT) && VIOGPU_WDDM_PRESENT_PROBES
             /* The one-shot copy probe saw a standard source with zero pixels.
              * DWM's steady-state source may be a native guest-alloc blob whose
              * shared pages should already carry the frame, or a standard 2D
@@ -3562,7 +3569,9 @@ NTSTATUS ExecutePresentTransaction(VIOGPU_WDDM_PRESENT_TRANSACTION *transaction,
             }
             KeMemoryBarrier();
             KeFlushIoBuffers(destination->ApertureMdl, FALSE, TRUE);
+#if VIOGPU_WDDM_PRESENT_PROBES
             ProbePresentCopy(transaction, &copyProbe);
+#endif
         }
     }
 
@@ -7192,11 +7201,12 @@ NTSTATUS MapApertureAllocation(_In_ VioGpuDod *adapter,
                 {
                     msmFlags |= MSM_BO_GPU_READONLY;
                 }
-                UINT blobFlags = VIRTIO_GPU_BLOB_FLAG_CREATE_GUEST_HANDLE;
-                if ((allocation->Flags & VIOGPU_WDDM_ALLOCATION_CPU_VISIBLE) != 0)
-                {
-                    blobFlags |= VIRTIO_GPU_BLOB_FLAG_USE_MAPPABLE;
-                }
+                // Native guest allocations are scanout candidates.  drm2kgsl
+                // can export a blob only when it was created with USE_MAPPABLE;
+                // gating that bit on CPU_VISIBLE made GPU-only render targets
+                // fall back to a full CPU readback despite shareable backing.
+                UINT blobFlags = VIRTIO_GPU_BLOB_FLAG_CREATE_GUEST_HANDLE |
+                                 VIRTIO_GPU_BLOB_FLAG_USE_MAPPABLE;
                 BOOLEAN ownershipRetained = FALSE;
                 VIOGPU_HOST_CONTEXT_RESULT result = nativeIdentity.Adapter->CreateNativeGuestAllocation(&nativeIdentity,
                                                                                                           allocation->ResourceId,
