@@ -1489,7 +1489,7 @@ jobs:
         shell: pwsh
         run: |
           python viogpu/package/verify_bundle.py --output out `
-            --mesa d69aa548d973d6f0135c2f8222af4e9c4d22ad1b --mesa-run 35953846432 `
+            --mesa 51db7fca76289efe71502bf7ac97f5fd6fbb8baa --mesa-run 47586382696 `
             --clvk 147b42342ed6cfeb1c41dd3e0db72ae953ad0d27 --clvk-run 34742607712 --version 100.6.101.58616
           if ($LASTEXITCODE) { throw 'Joint signed package identity mismatch' }
 
