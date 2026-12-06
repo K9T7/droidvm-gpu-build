@@ -31,7 +31,7 @@ jobs:
           submodules: true
       - uses: actions/setup-python@v5
         with:
-          python-version: '3.x'
+          python-version: '3.12'
       - name: Verify flat INF inventory and installer contract
         run: python -m unittest discover -s viogpu/package -p 'test_*.py'
       - name: Verify production one-shot vblank lifecycle and semantic negative controls
@@ -84,10 +84,22 @@ jobs:
           submodules: true
       - uses: actions/setup-python@v5
         with:
-          python-version: "3.x"
+          python-version: "3.12"
       - uses: ilammy/msvc-dev-cmd@v1
         with:
           arch: x64
+      - name: Select LLVM 22 from Visual Studio
+        shell: pwsh
+        run: |
+          $bin = Join-Path $env:VSINSTALLDIR 'VC\Tools\Llvm\x64\bin'
+          $clang = Join-Path $bin 'clang-cl.exe'
+          if (!(Test-Path $clang)) { throw 'LLVM not found' }
+          $version = (& $clang --version | Out-String)
+          Write-Host $version
+          if ($version -notmatch 'clang version (\d+)') { throw 'Unknown LLVM version' }
+          if ([int]$Matches[1] -lt 22) { throw 'LLVM too old' }
+          Add-Content $env:GITHUB_PATH $bin
+
       - name: Execute production batch wait and reset-query paths
         shell: pwsh
         run: python external/mesa/src/gallium/drivers/zink/zink_batch_wait_test.py
@@ -323,7 +335,7 @@ jobs:
         id: arm64_python
         uses: actions/setup-python@v5
         with:
-          python-version: "3.x"
+          python-version: "3.12"
 
       - name: Cache Python build wheels
         uses: actions/cache@v4
@@ -661,7 +673,7 @@ jobs:
         id: emulated_python
         uses: actions/setup-python@v5
         with:
-          python-version: "3.x"
+          python-version: "3.12"
 
       - name: Cache Python build wheels
         uses: actions/cache@v4
@@ -843,7 +855,7 @@ jobs:
           fetch-depth: 1
       - uses: actions/setup-python@v5
         with:
-          python-version: '3.x'
+          python-version: '3.12'
       - uses: ilammy/msvc-dev-cmd@v1
         with:
           arch: x64
