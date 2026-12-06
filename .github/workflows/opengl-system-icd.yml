@@ -17,7 +17,7 @@ jobs:
           submodules: true
       - uses: actions/setup-python@v5
         with:
-          python-version: '3.x'
+          python-version: '3.12'
       - name: Parse flat build and validation scripts
         shell: pwsh
         run: |
@@ -33,11 +33,11 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          gh run watch 35953846432 --repo sunflower2333/mesa --exit-status --interval 30
+          gh run watch 47586382696 --repo K9T7/droidvm-mesa-build --exit-status --interval 30
           if ($LASTEXITCODE) { throw 'Pinned Mesa run did not complete successfully' }
-          $source = gh run view 35953846432 --repo sunflower2333/mesa --json headSha --jq .headSha
-          if ($LASTEXITCODE -or $source.Trim() -ne 'd69aa548d973d6f0135c2f8222af4e9c4d22ad1b') { throw 'Pinned Mesa run source mismatch' }
-          gh run download 35953846432 --repo sunflower2333/mesa --dir mesa-opengl-artifacts
+          $source = gh run view 47586382696 --repo K9T7/droidvm-mesa-build --json headSha --jq .headSha
+          if ($LASTEXITCODE -or $source.Trim() -ne '51db7fca76289efe71502bf7ac97f5fd6fbb8baa') { throw 'Pinned Mesa run source mismatch' }
+          gh run download 47586382696 --repo K9T7/droidvm-mesa-build --dir mesa-opengl-artifacts
           if ($LASTEXITCODE) { throw 'Pinned Mesa artifact download failed' }
           python viogpu/opengl/package.py --payloads mesa-opengl-artifacts --verify-only
           if ($LASTEXITCODE) { throw 'Pinned Mesa source/hash/PE/export verification failed' }

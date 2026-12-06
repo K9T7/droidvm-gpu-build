@@ -231,6 +231,18 @@ jobs:
         with:
           arch: x64_arm64
 
+      - name: Select LLVM 22 from Visual Studio
+        shell: pwsh
+        run: |
+          $bin = Join-Path $env:VSINSTALLDIR 'VC\Tools\Llvm\x64\bin'
+          $clang = Join-Path $bin 'clang-cl.exe'
+          if (!(Test-Path $clang)) { throw 'LLVM not found' }
+          $version = (& $clang --version | Out-String)
+          Write-Host $version
+          if ($version -notmatch 'clang version (\d+)') { throw 'Unknown LLVM version' }
+          if ([int]$Matches[1] -lt 22) { throw 'LLVM too old' }
+          Add-Content $env:GITHUB_PATH $bin
+
       - name: Resolve Windows SDK identity
         id: arm64_sdk
         shell: pwsh
@@ -589,6 +601,18 @@ jobs:
         uses: ilammy/msvc-dev-cmd@v1
         with:
           arch: ${{ matrix.msvc }}
+
+      - name: Select LLVM 22 from Visual Studio
+        shell: pwsh
+        run: |
+          $bin = Join-Path $env:VSINSTALLDIR 'VC\Tools\Llvm\x64\bin'
+          $clang = Join-Path $bin 'clang-cl.exe'
+          if (!(Test-Path $clang)) { throw 'LLVM not found' }
+          $version = (& $clang --version | Out-String)
+          Write-Host $version
+          if ($version -notmatch 'clang version (\d+)') { throw 'Unknown LLVM version' }
+          if ([int]$Matches[1] -lt 22) { throw 'LLVM too old' }
+          Add-Content $env:GITHUB_PATH $bin
 
       - name: Resolve Windows SDK identity
         id: emulated_sdk
