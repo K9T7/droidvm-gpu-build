@@ -61,6 +61,7 @@ while read -r dir sha; do
 done < "$ROOT/scripts/a830-pins.txt"
 test "$(git -C "$D" rev-parse HEAD)" = "$DXIL_SPIRV_COMMIT"
 grep -Fq 'GPUId(chip_id=0x44050000, name="Adreno (TM) 830")' mesa/src/freedreno/common/freedreno_devices.py
+python3 "$ROOT/scripts/a830-r6-staging.py" "$SRC/virtio-d3d11/thirdparty/dxvk"
 # Record exact revisions for the release notes.
 {
   for d in virtio-drivers-windows-rs virtio-d3d11 virtio-d3d11/thirdparty/dxvk virtio-d3d12 \

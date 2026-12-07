@@ -101,6 +101,19 @@ jobs:
           ARCH=${{ matrix.arch }} scripts/build.sh
           ccache -s || true
 
+      - name: Verify R6 ARM64 UMD marker
+        run: |
+          python3 - <<'PYMARK'
+          from pathlib import Path
+          import struct
+          b=Path('out/arm64/dx11um_virtio.dll').read_bytes()
+          pe=struct.unpack_from('<I',b,0x3c)[0]
+          assert b[:2]==b'MZ' and b[pe:pe+4]==b'PE\0\0' and struct.unpack_from('<H',b,pe+4)[0]==0xaa64
+          for m in (b'A830-R6-STAGING: coherent memory without cached requirement',b'A830-R6-STAGING: wait instead of renaming'):
+              assert m in b, m
+          assert b'A830-R4-SYNC host queue wait failed' in Path('out/arm64/vulkan_freedreno.dll').read_bytes()
+          print('R6 UMD and R4 Turnip verified')
+          PYMARK
       - uses: actions/upload-artifact@v4
         with:
           name: bin-${{ matrix.arch }}
