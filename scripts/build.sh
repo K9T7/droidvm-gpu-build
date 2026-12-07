@@ -74,6 +74,13 @@ ddk_headers "$D11/include/winddk" >/dev/null
 LTO=-flto; [ "$ARCH" = x86 ] && LTO=
 make -C "$D11" -j"$JOBS" PREFIX=$PREFIX BUILD_DIR=build-$TAG LTO=$LTO
 cp "$D11/build-$TAG/dist/dx11um_virtio.dll" "$OUT/"
+python3 - "$OUT/dx11um_virtio.dll" <<'PYR7'
+from pathlib import Path
+import sys
+b = Path(sys.argv[1]).read_bytes()
+assert b'A830-R7-IA-SYNC: wait before NO_OVERWRITE' in b, 'R7 binary marker missing'
+print('R7 IA synchronization marker verified')
+PYR7
 endstep
 
 # ---------------------------------------------------------------- D3D12
