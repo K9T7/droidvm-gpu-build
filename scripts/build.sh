@@ -74,6 +74,15 @@ ddk_headers "$D11/include/winddk" >/dev/null
 LTO=-flto; [ "$ARCH" = x86 ] && LTO=
 make -C "$D11" -j"$JOBS" PREFIX=$PREFIX BUILD_DIR=build-$TAG LTO=$LTO
 cp "$D11/build-$TAG/dist/dx11um_virtio.dll" "$OUT/"
+python3 - "$OUT/dx11um_virtio.dll" <<'PYR8'
+from pathlib import Path
+import sys
+b = Path(sys.argv[1]).read_bytes()
+for marker in (b'A830-R8-SHARED: ResolveSharedResource', b'A830-R8-FREE: allocation='):
+    assert marker in b, marker
+assert b'A830-R7-IA-SYNC' not in b, 'unexpected R7 patch'
+print('R8 markers and R7 exclusion verified')
+PYR8
 endstep
 
 # ---------------------------------------------------------------- D3D12
