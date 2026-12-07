@@ -78,10 +78,11 @@ python3 - "$OUT/dx11um_virtio.dll" <<'PYR8'
 from pathlib import Path
 import sys
 b = Path(sys.argv[1]).read_bytes()
-for marker in (b'A830-R8-SHARED: ResolveSharedResource', b'A830-R8-FREE: allocation='):
+for marker in (b'A830-R8-SHARED: ResolveSharedResource', b'A830-R9-OWNER:', b'A830-R9-RELEASE:', b'A830-R9-CREATE-FAIL:'):
     assert marker in b, marker
 assert b'A830-R7-IA-SYNC' not in b, 'unexpected R7 patch'
-print('R8 markers and R7 exclusion verified')
+assert b'A830-R8-FREE:' not in b, 'obsolete per-allocation callback'
+print('R9 ownership and R8 resolve markers verified')
 PYR8
 endstep
 
