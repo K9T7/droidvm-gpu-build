@@ -34,6 +34,7 @@ for r in mesa virtio-drivers-windows-rs virtio-d3d11; do
 done
 
 python3 "$ROOT/scripts/a830-fix.py" "$SRC/mesa/src/freedreno/common/freedreno_devices.py"
+python3 "$ROOT/scripts/a830-r4-sync.py" "$SRC/mesa"
 # virtio-d3d11: its dxvk submodule commit only exists in the Droid-VM fork.
 if [ ! -f virtio-d3d11/thirdparty/dxvk/meson.build ]; then
   rm -rf virtio-d3d11/thirdparty/dxvk
