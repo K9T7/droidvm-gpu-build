@@ -35,7 +35,7 @@ freedreno_icd.aarch64.json = 1,,
 %ManufacturerName%=Standard,NTarm64.10.0...16299
 
 [Standard.NTarm64.10.0...16299]
-%VirtioGpu.DeviceDesc% = VirtioGpu_Inst, PCI\VEN_1AF4&DEV_1050&SUBSYS_11001AF4&REV_01
+%VirtioGpu.DeviceDesc% = VirtioGpu_Inst, PCI\VEN_1AF4&DEV_1050&SUBSYS_10501AF4&REV_01
 %VirtioGpu.DeviceDesc% = VirtioGpu_Inst, PCI\VEN_1AF4&DEV_1050
 
 [VirtioGpu_Files.Driver]
@@ -71,9 +71,9 @@ AddReg = VirtioGpu_Service_AddReg
 [VirtioGpu_Service_AddReg]
 ; bring-up diagnostics (diag build) only open this key, they do not create it
 HKR, "Parameters\Bringup",, 0x00000010
-; DroidVM crosvm without virtio-gpu feature 7: DRM blob pool = last 64 MiB of 3 GiB RAM (0x13c000000)
+; DroidVM crosvm without virtio-gpu feature 7: DRM blob pool = last 64 MiB of 4 GiB RAM (0x17c000000)
 ; 0x00010003 = DWORD + NOCLOBBER: reinstall keeps values set by the app
-HKR, "Parameters", PoolBaseLow,  0x00010003, 0x3c000000
+HKR, "Parameters", PoolBaseLow,  0x00010003, 0x7c000000
 HKR, "Parameters", PoolBaseHigh, 0x00010003, 0x00000001
 HKR, "Parameters", PoolSizeMiB,  0x00010003, 64
 
@@ -100,7 +100,7 @@ HKR, "Interrupt Management\MessageSignaledInterruptProperties", MessageNumberLim
 
 [Strings]
 diskId1 = "VirtIO GPU controller Installation Disk"
-VirtioGpu.DeviceDesc = "Qualcomm Adreno 829 (DroidVM, unofficial build)"
+VirtioGpu.DeviceDesc = "Qualcomm Adreno 830 (DroidVM, unofficial build)"
 ManufacturerName = "anonymix007 / DroidVM (unofficial build)"
 
 SERVICE_DEMAND_START = 0x3

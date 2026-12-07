@@ -6,15 +6,18 @@ ROOT=$(cd "$(dirname "$0")/.." && pwd)
 SRC=${SRC:-$ROOT/src}
 mkdir -p "$SRC" && cd "$SRC"
 
-clone() { # url dir [branch]
-  [ -d "$2/.git" ] && return
-  if [ -d "$2" ]; then
-    # dir pre-exists (e.g. restored build cache): clone aside and merge in
-    git clone -q --depth 1 ${3:+-b "$3"} "$1" "$2.clone"
-    cp -a "$2.clone/." "$2/" && rm -rf "$2.clone"
-  else
-    git clone -q --depth 1 ${3:+-b "$3"} "$1" "$2"
+clone() { # use the exact revisions from the reference build, not moving wingpu branches
+  local sha
+  sha=$(awk -v d="$2" '$1==d {print $2}' "$ROOT/scripts/a830-pins.txt")
+  test "${#sha}" = 40
+  if [ ! -d "$2/.git" ]; then
+    mkdir -p "$2"
+    git -C "$2" init -q
+    git -C "$2" remote add origin "$1"
+    git -C "$2" fetch -q --depth=1 origin "$sha"
+    git -C "$2" checkout -q --detach FETCH_HEAD
   fi
+  test "$(git -C "$2" rev-parse HEAD)" = "$sha"
 }
 for r in virtio-drivers-windows-rs virtio-d3d11 virtio-d3d12 vkd3d-proton mesa; do
   clone "https://github.com/Droid-VM/$r" "$r" "$DROIDVM_BRANCH"
@@ -30,10 +33,11 @@ for r in mesa virtio-drivers-windows-rs virtio-d3d11; do
   done
 done
 
+python3 "$ROOT/scripts/a830-fix.py" "$SRC/mesa/src/freedreno/common/freedreno_devices.py"
 # virtio-d3d11: its dxvk submodule commit only exists in the Droid-VM fork.
 if [ ! -f virtio-d3d11/thirdparty/dxvk/meson.build ]; then
   rm -rf virtio-d3d11/thirdparty/dxvk
-  git clone -q -b "$DROIDVM_BRANCH" https://github.com/Droid-VM/dxvk virtio-d3d11/thirdparty/dxvk
+  clone https://github.com/Droid-VM/dxvk virtio-d3d11/thirdparty/dxvk
   git -C virtio-d3d11/thirdparty/dxvk submodule update -q --init --recursive --depth 1
 fi
 
@@ -51,6 +55,11 @@ fi
 clone https://github.com/KhronosGroup/Vulkan-Headers Vulkan-Headers "$VULKAN_SDK_TAG"
 clone https://github.com/KhronosGroup/Vulkan-Loader Vulkan-Loader "$VULKAN_SDK_TAG"
 
+while read -r dir sha; do
+  test "$(git -C "$dir" rev-parse HEAD)" = "$sha"
+done < "$ROOT/scripts/a830-pins.txt"
+test "$(git -C "$D" rev-parse HEAD)" = "$DXIL_SPIRV_COMMIT"
+grep -Fq 'GPUId(chip_id=0x44050000, name="Adreno (TM) 830")' mesa/src/freedreno/common/freedreno_devices.py
 # Record exact revisions for the release notes.
 {
   for d in virtio-drivers-windows-rs virtio-d3d11 virtio-d3d11/thirdparty/dxvk virtio-d3d12 \
