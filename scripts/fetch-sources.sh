@@ -64,6 +64,7 @@ grep -Fq 'GPUId(chip_id=0x44050000, name="Adreno (TM) 830")' mesa/src/freedreno/
 python3 "$ROOT/scripts/a830-r6-staging.py" "$SRC/virtio-d3d11/thirdparty/dxvk"
 python3 "$ROOT/scripts/a830-r8-shared.py" "$SRC/virtio-d3d11"
 python3 "$ROOT/scripts/a830-r9-owner.py" "$SRC/virtio-d3d11"
+python3 "$ROOT/scripts/a830-r10-open.py" "$SRC/virtio-d3d11"
 # Record exact revisions for the release notes.
 {
   for d in virtio-drivers-windows-rs virtio-d3d11 virtio-d3d11/thirdparty/dxvk virtio-d3d12 \
