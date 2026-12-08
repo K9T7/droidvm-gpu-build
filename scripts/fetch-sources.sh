@@ -66,6 +66,7 @@ python3 "$ROOT/scripts/a830-r8-shared.py" "$SRC/virtio-d3d11"
 python3 "$ROOT/scripts/a830-r9-owner.py" "$SRC/virtio-d3d11"
 python3 "$ROOT/scripts/a830-r10-open.py" "$SRC/virtio-d3d11"
 python3 "$ROOT/scripts/a830-r11-ia-type.py" "$SRC/virtio-d3d11"
+python3 "$ROOT/scripts/a830-r12-upstream-ui.py" "$SRC/virtio-d3d11"
 # Record exact revisions for the release notes.
 {
   for d in virtio-drivers-windows-rs virtio-d3d11 virtio-d3d11/thirdparty/dxvk virtio-d3d12 \

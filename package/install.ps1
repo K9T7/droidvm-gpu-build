@@ -25,5 +25,33 @@ try {
     pnputil /add-driver "$inf" /install | Write-Host
     # 0 = ok, 3010 = ok, reboot required; 259 = no matching device (still staged)
     if ($LASTEXITCODE -notin 0, 3010, 259) { throw "pnputil failed with code $LASTEXITCODE" }
+    # Invalidate only driver shader caches. Keep logs, registry settings and
+    # previously staged driver packages intact for rollback.
+    $cacheRoots = @(
+        "$env:LOCALAPPDATA\dxvk",
+        "$env:LOCALAPPDATA\mesa_shader_cache",
+        "$env:LOCALAPPDATA\mesa_shader_cache_sf",
+        "$env:SystemRoot\System32\config\systemprofile\AppData\Local\dxvk",
+        "$env:SystemRoot\ServiceProfiles\LocalService\AppData\Local\dxvk",
+        "$env:SystemRoot\ServiceProfiles\NetworkService\AppData\Local\dxvk"
+    )
+    foreach ($profile in Get-ChildItem "$env:SystemDrive\Users" -Directory -ErrorAction SilentlyContinue) {
+        if ($profile.Attributes -band [IO.FileAttributes]::ReparsePoint) { continue }
+        foreach ($name in 'dxvk','mesa_shader_cache','mesa_shader_cache_sf') {
+            $cacheRoots += Join-Path $profile.FullName "AppData\Local\$name"
+        }
+    }
+    foreach ($cacheRoot in ($cacheRoots | Select-Object -Unique)) {
+        if (Test-Path -LiteralPath $cacheRoot -PathType Container) {
+            $item = Get-Item -LiteralPath $cacheRoot -Force
+            if ($item.Attributes -band [IO.FileAttributes]::ReparsePoint) { continue }
+            try {
+                Get-ChildItem -LiteralPath $cacheRoot -Force -ErrorAction Stop | Remove-Item -Recurse -Force -ErrorAction Stop
+                Write-Host "R12 shader cache cleared: $cacheRoot"
+            } catch {
+                Write-Warning "R12 cache cleanup incomplete: $cacheRoot : $_"
+            }
+        }
+    }
     Write-Host 'Done. Reboot is required.'
 } finally { Stop-Transcript | Out-Null }
