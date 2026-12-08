@@ -1,167 +1,42 @@
-# droidvm-gpu-build
+# DroidVM GPU — R12 (unofficial / não oficial)
 
-**Неофициальная** автоматическая сборка видеодрайвера VirtIO-GPU для
-**Windows 11 ARM64** в виртуальной машине [DroidVM](https://github.com/Droid-VM)
-(проверялась под Snapdragon 8 Gen 5 / Adreno 829).
+[Download R12](https://github.com/K9T7/droidvm-gpu-build/releases/tag/wingpu-a830-48029114197) · [English guide](https://github.com/K9T7/DroidVM/blob/universal/docs/INSTALLATION.md) · [Guia em português](https://github.com/K9T7/DroidVM/blob/universal/docs/INSTALLATION.pt-BR.md) · [Credits / Créditos](https://github.com/K9T7/DroidVM/blob/universal/docs/CREDITS.md)
 
-> ⚠️ Это **не** официальный релиз. Драйвер написали **anonymix007** и
-> **команда DroidVM**; этот репозиторий только собирает их открытые исходники
-> через GitHub Actions и упаковывает в установщик. Ошибки сборки/упаковки —
-> на совести этого репозитория, а не авторов драйвера. Не пишите авторам
-> баг-репорты по этой сборке.
->
-> Распространяется бесплатно, **не для продажи**. Без каких-либо гарантий.
+## Downloads
 
-## Статус (2 ноября 2026)
-
-Сборка доведена до работы именно под нашу связку: **DroidVM (dev 3348830) на
-Snapdragon 8 Gen 5 / Adreno 829, Windows 11 ARM64**. Тест — в DroidVM на
-реальном устройстве.
-
-![Диспетчер задач: Qualcomm Adreno 829 (DroidVM) в Windows 11 ARM64](docs/img/task-manager-adreno829.jpg)
-
-*Диспетчер задач в Windows 11 ARM64 под DroidVM: GPU — Qualcomm Adreno 829, build-37.*
-
-**Работает (проверено на устройстве):**
-- аппаратное ускорение рабочего стола: `dwm.exe` рисует через наш DirectX 11
-  драйвер → DXVK → Vulkan (Turnip) → GPU Adreno 829 телефона;
-- DirectX 11 / 10 приложения, уровень **D3D 11_1** (dxdiag: 11_1 … 9_1);
-- Chrome / Edge на GPU, видео YouTube 4K идёт почти без лагов;
-- прозрачность и эффекты Windows 11, Диспетчер задач видит GPU (3D-нагрузка, VRAM);
-- касание при разрешении 1920x1080 в DroidVM.
-
-**Известные проблемы:**
-- артефакты в элементах самой Windows: белые прямоугольники вместо части
-  системного текста и мусор по рамкам классических окон (браузер, видео и
-  DirectX-программы рисуются чисто). Оптимизации Turnip, ClearType, тени, MPO
-  и таймауты уже исключены; ищем в пути передачи содержимого окон (GDI);
-- **DirectX 12 не создаётся** (`vkd3d_create_device failed`) — DX12-игры пока не идут;
-- **DirectX 9** — отдельного драйвера нет, такие программы идут программно (WARP);
-- **OpenGL нет** — планируется (Mesa Zink: OpenGL поверх нашего Vulkan);
-- Vulkan-приложения напрямую ещё не проверялись.
-
-### Что сделано поверх исходников авторов (для DroidVM dev)
-- `vulkan_freedreno.dll` слинкован статически (иначе не грузился: libz/libwinpthread);
-- драйвер ядра берёт адрес пула памяти GPU из реестра: crosvm в DroidVM dev
-  не сообщает его (фича `DROIDVM_BOOT_POOL`), пул задан в INF под ВМ на **3 ГБ**;
-- Turnip узнаёт Adreno 829 по ID `0x44030a00`, который отдаёт хост;
-- своя `libvirglrenderer.so` для хоста (релизы `host-N`) — исправлена ошибка
-  привязки памяти (EINVAL);
-- программа **DroidVM GPU** (ниже) и автосбор логов.
-
-## Обязательные настройки DroidVM
-- Graphics: Renderer **VirGL**, Graphics API **Native Context**, Host driver **DRM to KGSL**,
-  Virtio-GPU → **Enable display device** включено, разрешение **1920x1080**;
-- Protected VM: **Pseudo Unprotected**; память ВМ лучше **5 ГБ и больше** (3 ГБ — мало,
-  Windows не хватает памяти). Пул GPU лежит в конце памяти ВМ, поэтому при смене памяти
-  или «Command buffer pool size» сначала задайте те же значения в программе
-  («Система» → «Настроить»), иначе будет чёрный экран;
-- аварийный выход: выключить Enable display device — Windows загрузится без драйвера.
-
-## Программа DroidVM GPU
-`DroidVM-GPU.exe` (релиз `app-latest`): состояние драйвера и GPU, нагрузка,
-отправка логов, переключатели исправлений Turnip, установка новых сборок
-драйвера. Сама обновляется (проверка каждую минуту) и сообщает о новой сборке
-драйвера; драйвер ставится только по кнопке.
-
-## Скачать
-
-Раздел [Releases](../../releases):
-
-| Файл | Что это |
+| File | Purpose / Finalidade |
 |---|---|
-| `DroidVM-GPU-Setup.exe` | установщик: ставит тестовый сертификат и драйвер, предлагает перезагрузку |
-| `DroidVM-GPU-Uninstall.exe` | откат: удаляет драйвер, сертификат, выключает TESTSIGNING (если его включил установщик) |
-| `DroidVM-GPU-driver.zip` | тот же пакет для ручной установки через `pnputil` |
-| `SHA256SUMS.txt` | контрольные суммы |
+| DroidVM-GPU-Setup.exe | Standard R12 installer / Instalador R12 padrão |
+| DroidVM-GPU-Setup-diag.exe | Diagnostic kernel driver / Versão de diagnóstico |
+| DroidVM-GPU-Uninstall.exe | Uninstaller / Desinstalador |
+| DroidVM-GPU-driver.zip | Manual driver installation / Pacote para instalação manual |
+| SHA256SUMS.txt | SHA-256 checksums / Verificação de integridade |
 
-## Установка
+## English
 
-1. **Сделайте клон (копию) диска ВМ.** Драйвер ядра экспериментальный; если
-   Windows не загрузится, проще всего вернуться к копии.
-2. В DroidVM перед запуском Windows включите резерв Hugepage (~3 ГБ).
-3. Внутри Windows запустите `DroidVM-GPU-Setup.exe` от администратора.
-   Он:
-   - создаёт точку восстановления (если включена защита системы);
-   - импортирует сертификат `DroidVM GPU Test (unofficial build)` в
-     «Доверенные корневые центры» и «Доверенные издатели» (компьютер);
-   - включает режим тестовой подписи `bcdedit /set testsigning on`
-     (без него тестово подписанный драйвер ядра не загрузится; при включённом
-     Secure Boot это невозможно);
-   - ставит драйвер через `pnputil /add-driver ... /install`;
-   - предлагает перезагрузку.
-4. После перезагрузки в «Диспетчере устройств» должен появиться
-   «Qualcomm Adreno 829 (DroidVM, unofficial build)» (до build-37 — «VirtIO GPU 3D controller»).
-5. Режим графики DroidVM — **Native Context** (см. настройки выше). Режим
-   **Vulkan** (Venus) в этой сборке не поддерживается.
+This is an experimental, test-signed Windows guest driver for DroidVM's Native Context DRM-to-KGSL path on ARM64. It is not an official DroidVM or Qualcomm release, and is not WHQL-certified.
 
-Журналы: `C:\ProgramData\DroidVM-GPU\install.log`, `uninstall.log`.
+R12 includes the previous A830 adaptations and backports of integer vertex signature reconciliation, shader lifetime handling, min10float normalization, conservative D3D11 capability reporting (FL 11_0, unsupported ROV/min-precision caps removed), and shader cache cleanup. Visual improvement was reported on one REDMAGIC 10S Pro / Adreno 830; the full R12 pixel suite, other devices and the modified Android APK are not yet validated. D3D12 and hardware video decoding require separate tests.
 
-## Откат
+Back up the stopped VM and its configuration. Attach the installer via a new auxiliary disk, temporarily disable VirtIO GPU and boot SimpleFB. Install the standard Setup.exe as administrator, shut down Windows, re-enable VirtIO GPU with VirGL / Native Context / DRM to KGSL, then boot and verify hardware rendering. Use the linked guide for the full procedure and rollback. Do not install on Mali/Xclipse or assume other Adreno models are compatible. Windows is not included.
 
-Любой из способов, затем перезагрузка:
+## Português (Brasil)
 
-- «Параметры → Приложения → Установленные приложения → DroidVM GPU driver → Удалить»;
-- `DroidVM-GPU-Uninstall.exe`;
-- вручную (PowerShell от администратора):
-  ```powershell
-  pnputil /enum-drivers   # найдите oemNN.inf с virtio_wddm_rs.inf
-  pnputil /delete-driver oemNN.inf /uninstall /force
-  bcdedit /set testsigning off
-  ```
-- если Windows не грузится — восстановите клон диска ВМ (или безопасный режим
-  → удалить драйвер).
+Este é um driver experimental para Windows 11 ARM64 dentro do DroidVM, com backend Native Context DRM to KGSL. Não é uma versão oficial do DroidVM ou da Qualcomm. A assinatura é de teste, sem certificação WHQL.
 
-После удаления Windows вернётся к «Базовому видеоадаптеру (Майкрософт)».
+A R12 integra correções de Direct2D/WinUI/DWM, precisão min10float, atributos inteiros dos vértices, recursos anunciados pelo Direct3D 11 e limpeza de caches. Houve melhora visual relatada em um REDMAGIC 10S Pro com Adreno 830. O teste completo de pixels da R12, outros aparelhos e o APK modificado ainda não foram validados.
 
-## Что внутри
+Faça backup da VM desligada e de suas configurações. Conecte um novo disco auxiliar com o instalador, desative temporariamente VirtIO GPU e inicie via SimpleFB. Execute Setup.exe como administrador, desligue o Windows, reative VirtIO GPU com VirGL / Native Context / DRM to KGSL e inicie novamente. Confira a aceleração real seguindo o tutorial acima. Em caso de falha, restaure o backup. Não utilize em Mali/Xclipse nem presuma compatibilidade com outras Adreno.
 
-| Файл в пакете | Исходник |
-|---|---|
-| `virtio_wddm_rs.sys` — драйвер ядра WDDM (Rust) | [Droid-VM/virtio-drivers-windows-rs](https://github.com/Droid-VM/virtio-drivers-windows-rs/tree/wingpu) |
-| `dx11um_virtio.dll` — DirectX 10/11 (DXVK внутри) | [Droid-VM/virtio-d3d11](https://github.com/Droid-VM/virtio-d3d11/tree/wingpu), [Droid-VM/dxvk](https://github.com/Droid-VM/dxvk/tree/wingpu) |
-| `dx12um_virtio.dll` — DirectX 12 | [Droid-VM/virtio-d3d12](https://github.com/Droid-VM/virtio-d3d12/tree/wingpu) + [Droid-VM/vkd3d-proton](https://github.com/Droid-VM/vkd3d-proton/tree/wingpu) |
-| `vulkan_freedreno.dll` — Vulkan (Turnip) | [Droid-VM/mesa](https://github.com/Droid-VM/mesa/tree/wingpu) |
-| `droidvm_vulkan.dll` — загрузчик Vulkan | [KhronosGroup/Vulkan-Loader](https://github.com/KhronosGroup/Vulkan-Loader) |
+## Credits / Créditos
 
-Точные коммиты каждой сборки указаны в описании релиза.
+The original DroidVM was created by [BigfootACA](https://github.com/BigfootACA) and its contributors. Original driver authorship belongs to anonymix007 and the DroidVM team, as credited in the inherited packaging README. [KhanhNguyen9872](https://github.com/KhanhNguyen9872) authored the decisive upstream UI fix proposals: [Triton PR #1](https://github.com/Droid-VM/virtio-d3d11/pull/1), [dxbc-spirv PR #109](https://github.com/doitsujin/dxbc-spirv/pull/109) and [guest packaging PR #1](https://github.com/Gl1ch5/droidvm-win11-gpu-driver/pull/1). Credit also goes to Gl1ch5, Mesa, DXVK, vkd3d-proton, virtio-win, Khronos and their respective contributors. K9T7 is a downstream integrator, not the creator of DroidVM or its underlying drivers.
 
-### Отличия от авторской сборки
+## Source and reproducibility / Código-fonte
 
-Авторский скрипт сборки не опубликован, поэтому:
+Exact release source: [63df36a](https://github.com/K9T7/droidvm-gpu-build/tree/63df36a26dd114ee37f5b210edb3edc2a3e2cd5f). [Build run 48029114197](https://github.com/K9T7/droidvm-gpu-build/actions/runs/48029114197). [Source pins](https://github.com/K9T7/droidvm-gpu-build/blob/63df36a26dd114ee37f5b210edb3edc2a3e2cd5f/scripts/a830-pins.txt), [R12 technical notes](https://github.com/K9T7/droidvm-gpu-build/blob/63df36a26dd114ee37f5b210edb3edc2a3e2cd5f/docs/A830-R12.md). Each component retains its original license and attribution. This documentation update does not change the signed binaries, checksums, release tag or original source commit.
 
-- заголовки и библиотеки WDK берутся из NuGet (`Microsoft.Windows.WDK.ARM64`,
-  `Microsoft.Windows.SDK.CPP`, версия в `versions.env`) вместо EWDK; для
-  clang генерируется регистронезависимый `-vfsoverlay`;
-- в `.cargo/config.toml` драйвера добавляется цель `aarch64-pc-windows-msvc`
-  (копия настроек x86_64);
-- INF в исходниках только для x64 — здесь свой ARM64 INF (`package/virtio_wddm_rs.inx`);
-- сабмодуль dxil-spirv в vkd3d-proton указывает на неопубликованный коммит:
-  используется ближайший публичный + патч `patches/dxil-spirv`;
-- **Venus (`vulkan_virtio.dll`) не включён**: в публичной ветке mesa у Venus
-  нет Windows-бэкенда (vtest исключён, WDDM-рендерера нет), он не линкуется;
-- драйвер подписан **тестовым** сертификатом, созданным при сборке
-  (или из секрета `SIGN_PFX_BASE64`/`SIGN_PFX_PASSWORD`).
 
-## Сборка
+## Previous documentation
 
-Всё делает [`.github/workflows/build.yml`](.github/workflows/build.yml):
-Linux (llvm-mingw, Rust nightly, meson) собирает бинарники, Windows-раннер
-делает каталог (Inf2Cat), подписывает (signtool) и собирает установщик
-(Inno Setup). Локально на Linux:
-
-```bash
-scripts/setup-winsdk.sh winsdk
-scripts/fetch-sources.sh
-ARCH=arm64 scripts/build.sh      # результат в out/arm64
-```
-
-План: артефакты A8xx → DirectX 12 → OpenGL (Zink) → ARM64EC (x64-игры) → x86 (32-битные игры).
-
-## Лицензия
-
-Исходный код драйвера — © anonymix007 и команда DroidVM, **GNU AGPL-3.0**
-(см. [LICENSE](LICENSE) и README исходных репозиториев). Скрипты этого
-репозитория распространяются на тех же условиях. Сторонние компоненты (DXVK,
-vkd3d-proton, Mesa, Vulkan-Loader) — под своими лицензиями. Продажа сборки
-запрещена.
+The inherited Russian-language README describes earlier Adreno 829 builds, not the validated state of R12. It is preserved unchanged in [docs/README.legacy.ru.md](docs/README.legacy.ru.md) for attribution and historical reference. Use the current R12 guide above instead of applying obsolete configuration assumptions.

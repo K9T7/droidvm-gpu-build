@@ -1,0 +1,30 @@
+name: Translate R12 release notes
+on:
+  push:
+    branches: [stable/r12]
+    paths:
+      - 'docs/RELEASE-R12.md'
+      - '.github/workflows/r12-release-notes.yml'
+permissions:
+  contents: write
+jobs:
+  update-notes:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Verify exact existing release and update description only
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          TAG=wingpu-a830-48029114197
+          PIN=63df36a26dd114ee37f5b210edb3edc2a3e2cd5f
+          refs=$(git ls-remote "https://github.com/K9T7/droidvm-gpu-build.git" "refs/tags/$TAG" "refs/tags/$TAG^{}")
+          actual=$(printf '%s\n' "$refs" | awk '$2 ~ /\^\{\}$/ {print $1}')
+          if [ -z "$actual" ]; then actual=$(printf '%s\n' "$refs" | awk -v t="refs/tags/$TAG" '$2==t {print $1}'); fi
+          test "$actual" = "$PIN"
+          gh release view "$TAG" --repo K9T7/droidvm-gpu-build --json assets --jq '.assets[].name' | grep -Fx DroidVM-GPU-Setup.exe
+          gh release edit "$TAG" --repo K9T7/droidvm-gpu-build --notes-file docs/RELEASE-R12.md
+          gh release view "$TAG" --repo K9T7/droidvm-gpu-build --json body --jq .body | grep -F 'Português (Brasil)'
