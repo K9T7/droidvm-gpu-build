@@ -1,5 +1,8 @@
 # DroidVM GPU — R12 (unofficial / não oficial)
 
+> **Current public package / Pacote atual:** [R12 Windows driver](https://github.com/K9T7/droidvm-gpu-build/tree/stable/r12) · [DroidVM Universal v0.2 / R13 Android host](https://github.com/K9T7/DroidVM/releases/tag/v0.2) · [Easy installation / Instalação simplificada](https://github.com/K9T7/DroidVM/blob/universal/docs/R13.md). R13 is a host-side pool negotiation update, not a replacement Windows driver. The R12 Windows installer remains unchanged. The reference A830 owner reported successful 8 GiB startup after daemon restart; the integrated APK and full pixel tests still need device validation. The experimental historical branch below is not the v0.2 installer.
+
+
 [Download R12](https://github.com/K9T7/droidvm-gpu-build/releases/tag/wingpu-a830-48029114197) · [English guide](https://github.com/K9T7/DroidVM/blob/universal/docs/INSTALLATION.md) · [Guia em português](https://github.com/K9T7/DroidVM/blob/universal/docs/INSTALLATION.pt-BR.md) · [Credits / Créditos](https://github.com/K9T7/DroidVM/blob/universal/docs/CREDITS.md)
 
 ## Downloads
