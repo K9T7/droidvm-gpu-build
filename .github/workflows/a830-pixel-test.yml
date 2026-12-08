@@ -1,0 +1,35 @@
+name: A830 standalone GPU diagnostic
+on:
+  push:
+    branches: ['diag/a830-pixel-test']
+permissions:
+  contents: read
+jobs:
+  compile:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - name: ARM64 toolchain
+        run: |
+          . ./versions.env
+          curl -sSLf --retry 5 -o lm.tar.xz "https://github.com/mstorsjo/llvm-mingw/releases/download/$LLVM_MINGW/llvm-mingw-$LLVM_MINGW-ucrt-ubuntu-22.04-x86_64.tar.xz"
+          mkdir -p /tmp/lm
+          tar xf lm.tar.xz -C /tmp/lm --strip-components=1
+      - name: Compile standalone diagnostic
+        run: |
+          mkdir -p diag-out
+          /tmp/lm/bin/aarch64-w64-mingw32-clang++ -O2 -std=c++17 -static tools/a830-pixel-test.cpp -o diag-out/A830-GPU-Test.exe -ld3d11 -ldxgi -ld2d1 -ld3dcompiler -luuid
+          python3 - <<'PY'
+          from pathlib import Path
+          import struct
+          b=Path('diag-out/A830-GPU-Test.exe').read_bytes()
+          p=struct.unpack_from('<I',b,0x3c)[0]
+          assert b[:2]==b'MZ' and b[p:p+4]==b'PE\0\0' and struct.unpack_from('<H',b,p+4)[0]==0xaa64
+          PY
+          cd diag-out
+          sha256sum A830-GPU-Test.exe > SHA256SUMS.txt
+      - uses: actions/upload-artifact@v4
+        with:
+          name: A830-GPU-Test
+          path: diag-out/
+          if-no-files-found: error
