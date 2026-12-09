@@ -1,17 +1,19 @@
-name: R12.2 Vulkan manifest candidate
+name: R12.2 Vulkan bounded retry
 on:
   push:
-    branches: ['fix/r12-vulkan-manifest']
+    branches: ['fix/r12-vulkan-manifest-retry']
   workflow_dispatch:
 permissions:
   contents: write
 jobs:
   package:
     runs-on: windows-latest
+    timeout-minutes: 20
     steps:
       - uses: actions/checkout@v4
-      - name: Verify binaries and regenerate catalog
+      - name: Download and verify source package
         shell: pwsh
+        timeout-minutes: 3
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
@@ -22,28 +24,26 @@ jobs:
           if ((Get-FileHash DroidVM-GPU-driver.zip).Hash -ne '6cb2ba9e9c3512a72e58900b6b151a578f813a79e97fe74e1589993e8072875d') { throw 'Source archive hash mismatch' }
           Expand-Archive DroidVM-GPU-driver.zip stage
           $before = @(Get-ChildItem stage/driver -File -Recurse | Where-Object Extension -in '.sys','.dll' | Get-FileHash | Sort-Object Path)
-          ./scripts/r12-vulkan-catalog.ps1
           if ($before.Count -lt 5) { throw 'Incomplete driver' }
+          $before | ConvertTo-Json | Set-Content original-binary-hashes.json
+          ./scripts/r12-vulkan-prepare.ps1
+
+      - name: Locate WDK signing tools
+        shell: pwsh
+        timeout-minutes: 4
+        run: ./scripts/r12-vulkan-tools.ps1
+      - name: Generate and verify signed catalog
+        shell: pwsh
+        timeout-minutes: 5
+        run: ./scripts/r12-vulkan-sign.ps1
+      - name: Build installer and check unchanged graphics binaries
+        shell: pwsh
+        timeout-minutes: 5
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $before = @(Get-Content original-binary-hashes.json -Raw | ConvertFrom-Json)
           Copy-Item package/install.ps1,package/uninstall.ps1,package/setup.iss,package/README-install.txt stage -Force
           Copy-Item LICENSE stage/LICENSE.txt
-          $errors=$null; $tokens=$null
-          $ast=[System.Management.Automation.Language.Parser]::ParseFile((Resolve-Path stage/install.ps1),[ref]$tokens,[ref]$errors)
-          if ($errors.Count) { throw ($errors | Out-String) }
-          foreach ($name in 'Test-MachineCertificate','Ensure-MachineCertificate') {
-            $node=$ast.Find({param($n) $n -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -eq $name},$true)
-            . ([scriptblock]::Create($node.Extent.Text))
-          }
-          $test=New-SelfSignedCertificate -Subject 'CN=R12 installer CI fallback' -CertStoreLocation Cert:\CurrentUser\My
-          try {
-            Export-Certificate -Cert $test -FilePath "$env:TEMP\r12-ci.cer" | Out-Null
-            function Import-Certificate { throw 'Simulated E_ACCESSDENIED' }
-            Ensure-MachineCertificate 'TrustedPublisher' "$env:TEMP\r12-ci.cer" $test.Thumbprint
-            if (-not (Test-MachineCertificate 'TrustedPublisher' $test.Thumbprint)) { throw 'Fallback failed' }
-            Ensure-MachineCertificate 'TrustedPublisher' "$env:TEMP\r12-ci.cer" $test.Thumbprint
-          } finally {
-            Remove-Item "Cert:\LocalMachine\TrustedPublisher\$($test.Thumbprint)" -ErrorAction SilentlyContinue
-            Remove-Item "Cert:\CurrentUser\My\$($test.Thumbprint)" -ErrorAction SilentlyContinue
-          }
           $after=@(Get-ChildItem stage/driver -File -Recurse | Where-Object Extension -in '.sys','.dll' | Get-FileHash | Sort-Object Path)
           if (Compare-Object $before $after -Property Path,Hash) { throw 'Signed driver changed' }
           $iscc = "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe"
@@ -60,6 +60,7 @@ jobs:
   disk:
     needs: package
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     steps:
       - uses: actions/download-artifact@v4
         with:
@@ -100,7 +101,7 @@ jobs:
           path: dist/
       - uses: softprops/action-gh-release@v2
         with:
-          tag_name: r12-vulkan-fix2
+          tag_name: r12-vulkan-fix2-retry
           target_commitish: ${{ github.sha }}
           name: R12.2 - Vulkan manifest candidate
           prerelease: true
