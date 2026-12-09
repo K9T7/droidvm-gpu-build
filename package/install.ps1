@@ -1,30 +1,75 @@
-# DroidVM GPU driver (unofficial build) - install helper, run elevated.
+# R12 installer hotfix. Driver bytes and Windows trust policy are unchanged.
 param([string]$Dir = $PSScriptRoot)
 $ErrorActionPreference = 'Stop'
+function Test-MachineCertificate {
+    param([string]$Store,[string]$Thumbprint)
+    $s = New-Object System.Security.Cryptography.X509Certificates.X509Store($Store,'LocalMachine')
+    try {
+        $s.Open([System.Security.Cryptography.X509Certificates.OpenFlags]::ReadOnly)
+        return ($s.Certificates.Find('FindByThumbprint',$Thumbprint,$false).Count -gt 0)
+    } finally { $s.Close() }
+}
+function Ensure-MachineCertificate {
+    param([string]$Store,[string]$Path,[string]$Thumbprint)
+    try { if (Test-MachineCertificate $Store $Thumbprint) { Write-Host "Already trusted: $Store"; return } }
+    catch { Write-Warning "Cannot inspect store: $_" }
+    try { Import-Certificate -FilePath $Path -CertStoreLocation "Cert:\LocalMachine\$Store" -ErrorAction Stop | Out-Null }
+    catch { Write-Warning "Import-Certificate failed for $Store : $_" }
+    try { if (Test-MachineCertificate $Store $Thumbprint) { Write-Host "Verified certificate: $Store"; return } }
+    catch { Write-Warning "Cannot verify import: $_" }
+    Write-Host "Trying certutil for $Store"
+    & "$env:SystemRoot\System32\certutil.exe" -addstore $Store $Path | Write-Host
+    $code = $LASTEXITCODE
+    if (Test-MachineCertificate $Store $Thumbprint) { Write-Host "Verified certificate after certutil: $Store"; return }
+    throw "Certificate trust failed in $Store (certutil exit $code). Check administrator rights or certificate policy."
+}
+function Get-ExactStagedPackage {
+    param([string]$Inf,[string]$Catalog)
+    $ih = (Get-FileHash -LiteralPath $Inf).Hash
+    $ch = (Get-FileHash -LiteralPath $Catalog).Hash
+    $published = @(Get-ChildItem "$env:SystemRoot\INF\oem*.inf" -File | Where-Object { (Get-FileHash -LiteralPath $_.FullName).Hash -eq $ih })
+    if (-not $published.Count) { throw 'Exact R12 INF not registered as an OEM driver.' }
+    $matches = @(Get-ChildItem "$env:SystemRoot\System32\DriverStore\FileRepository" -Directory -Filter 'virtio_wddm_rs.inf_*' | Where-Object {
+        $i=Join-Path $_.FullName 'virtio_wddm_rs.inf'
+        $c=Join-Path $_.FullName 'virtio_wddm_rs.cat'
+        (Test-Path -LiteralPath $i -PathType Leaf) -and (Test-Path -LiteralPath $c -PathType Leaf) -and
+        (Get-FileHash -LiteralPath $i).Hash -eq $ih -and (Get-FileHash -LiteralPath $c).Hash -eq $ch
+    })
+    if (-not $matches.Count) { throw 'Exact signed R12 INF/catalog not found together in Driver Store.' }
+    return @($published | ForEach-Object { $_.Name })
+}
 $log = Join-Path $env:ProgramData 'DroidVM-GPU\install.log'
 New-Item -ItemType Directory -Force (Split-Path $log) | Out-Null
 Start-Transcript -Path $log -Append | Out-Null
+$exitCode = 1
 try {
-    try { Checkpoint-Computer -Description 'Before DroidVM GPU driver' -RestorePointType DEVICE_DRIVER_INSTALL } catch { Write-Host "Restore point skipped: $_" }
-
+    $principal = New-Object Security.Principal.WindowsPrincipal([Security.Principal.WindowsIdentity]::GetCurrent())
+    if (-not $principal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)) { throw 'Run setup as administrator.' }
+    if ($env:PROCESSOR_ARCHITECTURE -ne 'ARM64') { throw 'Native ARM64 Windows PowerShell required.' }
     $cer = Join-Path $Dir 'DroidVM-GPU-Test.cer'
-    foreach ($store in 'Root', 'TrustedPublisher') {
-        Import-Certificate -FilePath $cer -CertStoreLocation "Cert:\LocalMachine\$store" | Out-Null
-        Write-Host "Certificate imported into LocalMachine\$store"
-    }
-
-    # A test-signed kernel driver only loads with TESTSIGNING enabled.
-    $bcd = (bcdedit /enum '{current}') -join "`n"
-    if ($bcd -notmatch 'testsigning\s+Yes') {
-        bcdedit /set testsigning on | Write-Host
-        if ($LASTEXITCODE -ne 0) { throw 'bcdedit /set testsigning on failed (Secure Boot enabled?)' }
+    $inf = Join-Path $Dir 'driver\virtio_wddm_rs.inf'
+    $cat = Join-Path $Dir 'driver\virtio_wddm_rs.cat'
+    foreach ($p in @($cer,$inf,$cat)) { if (-not (Test-Path -LiteralPath $p -PathType Leaf)) { throw "Missing package file: $p" } }
+    $certificate = New-Object System.Security.Cryptography.X509Certificates.X509Certificate2($cer)
+    $signature = Get-AuthenticodeSignature -FilePath $cat
+    if (-not $signature.SignerCertificate -or $signature.SignerCertificate.Thumbprint -ne $certificate.Thumbprint -or $signature.Status -eq 'HashMismatch') { throw 'Catalog signer mismatch or invalid catalog hash.' }
+    try { Checkpoint-Computer -Description 'Before DroidVM GPU driver' -RestorePointType DEVICE_DRIVER_INSTALL } catch { Write-Host "Restore point skipped: $_" }
+    Ensure-MachineCertificate 'Root' $cer $certificate.Thumbprint
+    # Publisher ACL/policy is never altered. Windows may prompt or reject the package normally.
+    try { Ensure-MachineCertificate 'TrustedPublisher' $cer $certificate.Thumbprint }
+    catch { Write-Warning "Publisher store unavailable: $_. Continuing with normal Windows driver trust checks; approve the matching publisher if prompted." }
+    $bcd = (& "$env:SystemRoot\System32\bcdedit.exe" /enum '{current}') -join [Environment]::NewLine
+    if ($LASTEXITCODE -ne 0) { throw 'Cannot read boot configuration.' }
+    if ($bcd -notmatch '(?im)^\s*testsigning\s+(Yes|Sim|Ja|Oui|Si)\s*$') {
+        & "$env:SystemRoot\System32\bcdedit.exe" /set testsigning on | Write-Host
+        if ($LASTEXITCODE -ne 0) { throw 'Cannot enable test signing; check boot policy.' }
         Set-Content (Join-Path (Split-Path $log) 'testsigning-enabled-by-us') '1'
     }
-
-    $inf = Join-Path $Dir 'driver\virtio_wddm_rs.inf'
-    pnputil /add-driver "$inf" /install | Write-Host
-    # 0 = ok, 3010 = ok, reboot required; 259 = no matching device (still staged)
-    if ($LASTEXITCODE -notin 0, 3010, 259) { throw "pnputil failed with code $LASTEXITCODE" }
+    & "$env:SystemRoot\System32\pnputil.exe" /add-driver $inf /install | Write-Host
+    $pnpCode = $LASTEXITCODE
+    if ($pnpCode -notin 0,3010,259) { throw "PnPUtil failed with code $pnpCode. See install.log and setupapi.dev.log." }
+    $packages = @(Get-ExactStagedPackage $inf $cat)
+    Write-Host "Verified exact R12 Driver Store package: $($packages -join ', ')"
     # Invalidate only driver shader caches. Keep logs, registry settings and
     # previously staged driver packages intact for rollback.
     $cacheRoots = @(
@@ -53,5 +98,14 @@ try {
             }
         }
     }
-    Write-Host 'Done. Reboot is required.'
-} finally { Stop-Transcript | Out-Null }
+
+    try {
+        $devices = @(Get-CimInstance Win32_PnPSignedDriver -ErrorAction Stop | Where-Object { $_.DeviceID -like 'PCI\VEN_1AF4&DEV_1050*' -and $_.InfName -in $packages })
+        if ($devices.Count) { Write-Host 'R12 associated with VirtIO GPU; rendering still needs testing.' }
+        else { Write-Host 'R12 staged, not yet associated with VirtIO GPU.' }
+    } catch { Write-Warning "Device association unknown: $_" }
+    Write-Host 'SUCCESS: exact package staged. Shut down Windows completely before enabling VirtIO GPU.'
+    $exitCode = 0
+} catch { Write-Host "INSTALL FAILED: $_"; Write-Host "Diagnostic log: $log" }
+finally { Stop-Transcript | Out-Null }
+exit $exitCode

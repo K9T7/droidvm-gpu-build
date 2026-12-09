@@ -1,0 +1,108 @@
+name: R12 installer hotfix (preserve signed driver)
+on:
+  push:
+    branches: ['fix/r12-installer']
+  workflow_dispatch:
+permissions:
+  contents: write
+jobs:
+  package:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Verify and repackage original signed driver
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          New-Item -ItemType Directory -Force stage,dist | Out-Null
+          gh release download wingpu-a830-48029114197 -R K9T7/droidvm-gpu-build -p DroidVM-GPU-driver.zip -D .
+          if ($LASTEXITCODE) { throw 'Download failed' }
+          if ((Get-FileHash DroidVM-GPU-driver.zip).Hash -ne 'f71cf747ef7cc91094e5e2a95fd4eab98f6c27d58dd58c228a513c8d4bcfdeb3') { throw 'Source archive hash mismatch' }
+          Expand-Archive DroidVM-GPU-driver.zip stage
+          $before = @(Get-ChildItem stage/driver -File -Recurse | Get-FileHash | Sort-Object Path)
+          if ($before.Count -lt 5) { throw 'Incomplete driver' }
+          Copy-Item package/install.ps1,package/uninstall.ps1,package/setup.iss,package/README-install.txt stage -Force
+          Copy-Item LICENSE stage/LICENSE.txt
+          $errors=$null; $tokens=$null
+          $ast=[System.Management.Automation.Language.Parser]::ParseFile((Resolve-Path stage/install.ps1),[ref]$tokens,[ref]$errors)
+          if ($errors.Count) { throw ($errors | Out-String) }
+          foreach ($name in 'Test-MachineCertificate','Ensure-MachineCertificate') {
+            $node=$ast.Find({param($n) $n -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -eq $name},$true)
+            . ([scriptblock]::Create($node.Extent.Text))
+          }
+          $test=New-SelfSignedCertificate -Subject 'CN=R12 installer CI fallback' -CertStoreLocation Cert:\CurrentUser\My
+          try {
+            Export-Certificate -Cert $test -FilePath "$env:TEMP\r12-ci.cer" | Out-Null
+            function Import-Certificate { throw 'Simulated E_ACCESSDENIED' }
+            Ensure-MachineCertificate 'TrustedPublisher' "$env:TEMP\r12-ci.cer" $test.Thumbprint
+            if (-not (Test-MachineCertificate 'TrustedPublisher' $test.Thumbprint)) { throw 'Fallback failed' }
+            Ensure-MachineCertificate 'TrustedPublisher' "$env:TEMP\r12-ci.cer" $test.Thumbprint
+          } finally {
+            Remove-Item "Cert:\LocalMachine\TrustedPublisher\$($test.Thumbprint)" -ErrorAction SilentlyContinue
+            Remove-Item "Cert:\CurrentUser\My\$($test.Thumbprint)" -ErrorAction SilentlyContinue
+          }
+          $after=@(Get-ChildItem stage/driver -File -Recurse | Get-FileHash | Sort-Object Path)
+          if (Compare-Object $before $after -Property Path,Hash) { throw 'Signed driver changed' }
+          $iscc = "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe"
+          if (-not (Test-Path $iscc)) { choco install innosetup -y --no-progress; if ($LASTEXITCODE) { throw 'Inno install failed' } }
+          Push-Location stage
+          try { & $iscc /Q /DAppVersion=12.0.1 setup.iss; if ($LASTEXITCODE) { throw 'Inno compile failed' } } finally { Pop-Location }
+          Copy-Item stage/DroidVM-GPU-Setup.exe dist/
+          Compress-Archive -Path stage/driver,stage/DroidVM-GPU-Test.cer,stage/install.ps1,stage/uninstall.ps1 -DestinationPath dist/DroidVM-GPU-driver.zip
+          Get-ChildItem dist -File | ForEach-Object { "{0}  {1}" -f (Get-FileHash $_.FullName).Hash.ToLower(),$_.Name } | Set-Content dist/SHA256SUMS.txt
+      - uses: actions/upload-artifact@v4
+        with:
+          name: R12-installer-hotfix
+          path: dist/
+  disk:
+    needs: package
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: R12-installer-hotfix
+          path: dist
+      - name: Create and verify offline QCOW2
+        run: |
+          set -euo pipefail
+          cd dist
+          sed -i 's/\r$//' SHA256SUMS.txt
+          sha256sum -c SHA256SUMS.txt
+          sudo apt-get update -q
+          sudo apt-get install -y qemu-utils dosfstools mtools
+          truncate -s 256M /tmp/r12-fat.raw
+          mkfs.fat -F 32 -h 2048 -n WINGPU_R12 /tmp/r12-fat.raw
+          mcopy -i /tmp/r12-fat.raw DroidVM-GPU-Setup.exe ::/
+          python3 - <<'PY'
+          import os,struct,shutil
+          size=os.path.getsize('/tmp/r12-fat.raw')//512
+          mbr=bytearray(512)
+          mbr[440:444]=os.urandom(4)
+          mbr[446:462]=struct.pack('<B3sB3sII',0,bytes([32,33,0]),12,bytes([254,255,255]),2048,size)
+          mbr[510:512]=bytes([85,170])
+          with open('/tmp/r12.raw','wb') as f:
+              f.write(mbr); f.seek(2048*512)
+              with open('/tmp/r12-fat.raw','rb') as src: shutil.copyfileobj(src,f)
+          PY
+          qemu-img convert -f raw -O qcow2 /tmp/r12.raw Windows-GPU-R12.qcow2
+          qemu-img check Windows-GPU-R12.qcow2
+          qemu-img compare -f raw -F qcow2 /tmp/r12.raw Windows-GPU-R12.qcow2
+          qemu-img convert -f qcow2 -O raw Windows-GPU-R12.qcow2 /tmp/r12-check.raw
+          mcopy -i /tmp/r12-check.raw@@1048576 ::/DroidVM-GPU-Setup.exe /tmp/r12-check.exe
+          cmp DroidVM-GPU-Setup.exe /tmp/r12-check.exe
+          sha256sum DroidVM-GPU-Setup.exe DroidVM-GPU-driver.zip Windows-GPU-R12.qcow2 > SHA256SUMS.txt
+      - uses: actions/upload-artifact@v4
+        with:
+          name: R12-hotfix-complete
+          path: dist/
+      - uses: softprops/action-gh-release@v2
+        with:
+          tag_name: r12-installer-fix1
+          target_commitish: ${{ github.sha }}
+          name: R12.1 - installer hotfix
+          prerelease: true
+          body: |
+            Fix for certificate import E_ACCESSDENIED and false success. Original signed driver binaries, INF, catalog and certificate unchanged. New installer wrapper is not Authenticode-signed; driver remains test-signed. CI tests certificate fallback and disk integrity; actual Windows ARM64 installation and GPU rendering remain unverified. Use this QCOW2 instead of the old embedded R12 installer. Shut down instead of restarting.
+          files: dist/*
