@@ -1,0 +1,24 @@
+name: Publish validated R12.2 release notes
+on:
+  push:
+    branches: [gpu-3d-build]
+    paths: ['.github/workflows/publish-r12.2-notes.yml']
+  workflow_dispatch:
+permissions:
+  contents: write
+jobs:
+  update:
+    runs-on: ubuntu-latest
+    env:
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Verify published driver and update notes only
+        run: |
+          set -euo pipefail
+          test "$GITHUB_REPOSITORY" = K9T7/droidvm-gpu-build
+          test "$(gh api repos/$GITHUB_REPOSITORY/releases/tags/r12-vulkan-fix2-retry --jq '.assets[] | select(.name=="Windows-GPU-R12.qcow2") | .digest')" = sha256:0cd62be8d33d9cf3a918113dacd45fbc3bea15bae99e87d7927ccea1ab396552
+          test "$(gh api repos/$GITHUB_REPOSITORY/releases/tags/r12-vulkan-fix2-retry --jq '.assets[] | select(.name=="DroidVM-GPU-Setup.exe") | .digest')" = sha256:f0a78119c59a1e94b39746e2b81e91f4ed2dc296a043265875ebd23767e848fe
+          gh release edit r12-vulkan-fix2-retry -R "$GITHUB_REPOSITORY" --title 'R12.2 | Vulkan fix validated on Adreno 830' --prerelease --notes-file docs/RELEASE-R12.2.md
