@@ -1,0 +1,22 @@
+name: Update verified R12.1 release notes
+on:
+  push:
+    branches: ['docs/r12.1-confirmed']
+    paths: ['.github/workflows/r12-confirmed-notes.yml']
+  workflow_dispatch:
+permissions:
+  contents: write
+jobs:
+  notes:
+    runs-on: ubuntu-latest
+    env:
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Verify exact working release and update notes only
+        run: |
+          set -euo pipefail
+          test "$GITHUB_REPOSITORY" = K9T7/droidvm-gpu-build
+          actual=$(gh api "repos/$GITHUB_REPOSITORY/releases/tags/r12-installer-fix1" --jq '.assets[] | select(.name=="Windows-GPU-R12.qcow2") | .digest')
+          test "$actual" = sha256:0bb941e6e8e900494a0448a287bb171e17009a426f9ea16b1d3f7e9ac28f1903
+          gh release edit r12-installer-fix1 -R "$GITHUB_REPOSITORY" --notes-file docs/R12.1-release-confirmed.md
