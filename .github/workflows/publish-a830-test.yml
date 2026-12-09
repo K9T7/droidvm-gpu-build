@@ -1,0 +1,48 @@
+name: Publish verified A830 GPU diagnostic
+on:
+  push:
+    branches: ['docs/publish-a830-test']
+    paths: ['.github/workflows/publish-a830-test.yml']
+  workflow_dispatch:
+permissions:
+  contents: write
+  actions: read
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    env:
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - name: Verify original artifact and extract
+        run: |
+          set -euo pipefail
+          test "$GITHUB_REPOSITORY" = K9T7/droidvm-gpu-build
+          test "$(gh api repos/$GITHUB_REPOSITORY/actions/runs/47952464366 --jq .conclusion)" = success
+          test "$(gh api repos/$GITHUB_REPOSITORY/actions/runs/47952464366 --jq .head_sha)" = 3e5b00443f74eb301feef113ebacaaf001869a92
+          gh api repos/$GITHUB_REPOSITORY/actions/artifacts/16119358718/zip > A830-GPU-Test.zip
+          echo 'bd6307b59bb064189611a86b89f5676561f0a61fa9f71e1835b7c56471b12b31  A830-GPU-Test.zip' | sha256sum -c -
+          mkdir dist
+          unzip -q A830-GPU-Test.zip -d dist
+          cd dist
+          sha256sum -c SHA256SUMS.txt
+          python3 - <<'PY'
+          from pathlib import Path
+          import struct
+          b=Path('A830-GPU-Test.exe').read_bytes()
+          p=struct.unpack_from('<I',b,0x3c)[0]
+          assert b[:2]==b'MZ' and b[p:p+4]==b'PE\0\0' and struct.unpack_from('<H',b,p+4)[0]==0xaa64
+          PY
+      - name: Publish standalone diagnostic
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: a830-gpu-test-v1
+          target_commitish: 3e5b00443f74eb301feef113ebacaaf001869a92
+          name: A830 GPU Test 1.0 - Windows ARM64
+          prerelease: true
+          body: |
+            Original verified diagnostic from CI run 47952464366, not rebuilt. Runs Direct3D 11 and Direct2D pixel checks with hardware and WARP separately; no driver or registry modifications. Not a FPS benchmark. Run in Windows ARM64 PowerShell and save stdout. TEST_COMPLETE alone does not prove success: inspect hardware PASS and MISMATCH lines.
+          files: |
+            dist/A830-GPU-Test.exe
+            dist/SHA256SUMS.txt
+            A830-GPU-Test.zip
+          fail_on_unmatched_files: true
