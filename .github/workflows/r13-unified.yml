@@ -1,0 +1,97 @@
+name: R13 unified native GPU installer
+on:
+  push:
+    branches: [work/r13-unified-native]
+    paths: ['r13-unified/**', '.github/workflows/r13-unified.yml']
+  workflow_dispatch:
+permissions:
+  actions: read
+  contents: write
+jobs:
+  package:
+    runs-on: windows-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Fetch pinned base and sidecar artifacts
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $ErrorActionPreference='Stop'
+          gh release download r12-vulkan-fix2-retry -R K9T7/droidvm-gpu-build -p DroidVM-GPU-driver.zip
+          if ($LASTEXITCODE) {throw 'Base download failed'}
+          cmd /c 'gh api repos/K9T7/droidvm-gpu-build/actions/artifacts/15961242339/zip > gl.zip'
+          if ($LASTEXITCODE) {throw 'GL download failed'}
+          cmd /c 'gh api repos/K9T7/droidvm-gpu-build/actions/artifacts/15960869084/zip > cl.zip'
+          if ($LASTEXITCODE) {throw 'CL download failed'}
+          python r13-unified/prepare.py
+          if ($LASTEXITCODE) {throw 'Composition failed'}
+      - name: Locate WDK tools
+        shell: pwsh
+        run: ./scripts/r12-vulkan-tools.ps1
+      - name: Verify catalog and build single installer
+        shell: pwsh
+        run: ./r13-unified/sign-build.ps1
+      - uses: actions/upload-artifact@v4
+        with:
+          name: R13-unified-package
+          path: dist/
+          if-no-files-found: error
+  disk:
+    needs: package
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: R13-unified-package
+          path: dist
+      - name: Verify and assemble offline QCOW2
+        run: |
+          set -euo pipefail
+          cd dist
+          sed -i 's/\r$//' SHA256SUMS.txt
+          sha256sum -c SHA256SUMS.txt
+          sudo apt-get update -q
+          sudo apt-get install -y qemu-utils dosfstools mtools
+          truncate -s 256M /tmp/r13-fat.raw
+          mkfs.fat -F 32 -h 2048 -n WINGPU_R13 /tmp/r13-fat.raw
+          mcopy -i /tmp/r13-fat.raw DroidVM-GPU-Setup.exe ::/
+          python3 - <<'PY'
+          import os,struct,shutil
+          size=os.path.getsize('/tmp/r13-fat.raw')//512
+          mbr=bytearray(512)
+          mbr[440:444]=os.urandom(4)
+          mbr[446:462]=struct.pack('<B3sB3sII',0,bytes([32,33,0]),12,bytes([254,255,255]),2048,size)
+          mbr[510:512]=b'\x55\xaa'
+          with open('/tmp/r13.raw','wb') as f:
+              f.write(mbr);f.seek(2048*512)
+              with open('/tmp/r13-fat.raw','rb') as src:shutil.copyfileobj(src,f)
+          PY
+          qemu-img convert -f raw -O qcow2 /tmp/r13.raw Windows-GPU-R13-Unified.qcow2
+          qemu-img check Windows-GPU-R13-Unified.qcow2
+          qemu-img compare -f raw -F qcow2 /tmp/r13.raw Windows-GPU-R13-Unified.qcow2
+          qemu-img convert -f qcow2 -O raw Windows-GPU-R13-Unified.qcow2 /tmp/check.raw
+          mcopy -i /tmp/check.raw@@1048576 ::/DroidVM-GPU-Setup.exe /tmp/check.exe
+          cmp DroidVM-GPU-Setup.exe /tmp/check.exe
+          sha256sum DroidVM-GPU-Setup.exe DroidVM-GPU-driver.zip Windows-GPU-R13-Unified.qcow2 > SHA256SUMS.txt
+      - uses: actions/upload-artifact@v4
+        with:
+          name: R13-unified-complete
+          path: dist/
+      - uses: softprops/action-gh-release@v2
+        with:
+          tag_name: r13-unified-native-candidate
+          target_commitish: ${{ github.sha }}
+          name: R13 Unified native ARM64 - experimental candidate
+          prerelease: true
+          body: |
+            One installer on auxiliary QCOW2. Original R12.2 SYS, D3D and Vulkan binaries and manifest preserved byte-for-byte; new INF 20.15.3.0 and test-signed catalog.
+            Adds native ARM64 Zink/EGL/GLES and clvk; system OpenCL registered after staging; experimental native desktop OpenGL device ICD.
+            Back up VM. Boot SimpleFB, install, fully shut down, enable VirtIO GPU. Test installed APIs; system WGL and unified installation remain unvalidated on device. No x64/x86 claim. R12.2 remains stable fallback.
+          files: dist/*
+          fail_on_unmatched_files: true
