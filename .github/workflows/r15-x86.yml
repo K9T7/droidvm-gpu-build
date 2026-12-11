@@ -1,0 +1,146 @@
+name: R15 isolated x86 graphics probes
+on:
+  push:
+    branches: [work/r15-x86-probes]
+    paths: ['r15-x86/**', '.github/workflows/r15-x86.yml']
+  workflow_dispatch:
+permissions:
+  actions: read
+  contents: write
+jobs:
+  compile:
+    runs-on: windows-2022
+    strategy:
+      fail-fast: false
+      matrix:
+        arch: [x86]
+    steps:
+      - uses: actions/checkout@v4
+      - name: Retrieve exact API headers
+        shell: pwsh
+        run: |
+          $ErrorActionPreference='Stop'
+          git init vk-headers
+          git -C vk-headers fetch --depth 1 https://github.com/KhronosGroup/Vulkan-Headers.git 6802bb4733b63ed5efd3adb308a6c885ef180ea1
+          if ($LASTEXITCODE) {throw 'Vulkan headers fetch failed'}
+          git -C vk-headers checkout --detach FETCH_HEAD
+          if ((git -C vk-headers rev-parse HEAD) -ne '6802bb4733b63ed5efd3adb308a6c885ef180ea1') {throw 'Vulkan header mismatch'}
+          git init cl-headers
+          git -C cl-headers fetch --depth 1 https://github.com/KhronosGroup/OpenCL-Headers.git 386ca390b2f52efeb3e1a55a500690eb8013f60e
+          if ($LASTEXITCODE) {throw 'CL headers fetch failed'}
+          git -C cl-headers checkout --detach FETCH_HEAD
+          if ((git -C cl-headers rev-parse HEAD) -ne '386ca390b2f52efeb3e1a55a500690eb8013f60e') {throw 'CL header mismatch'}
+      - name: Compile actual architecture probe
+        shell: cmd
+        run: |
+          call "%ProgramFiles%\Microsoft Visual Studio\2022\Enterprise\Common7\Tools\VsDevCmd.bat" -arch=${{ matrix.arch }} -host_arch=x64
+          if errorlevel 1 exit /b 1
+          mkdir compiled
+          cl /nologo /EHsc /O2 /MT /std:c++17 /D_WIN32_WINNT=0x0A00 /Ivk-headers\include /Icl-headers r15-x86\probe.cpp /Fe:compiled\r14-probe-${{ matrix.arch }}.exe
+          if errorlevel 1 exit /b 1
+          compiled\r14-probe-${{ matrix.arch }}.exe --selftest
+          if errorlevel 1 exit /b 1
+      - uses: actions/upload-artifact@v4
+        with:
+          name: r14-probe-${{ matrix.arch }}
+          path: compiled/*.exe
+          if-no-files-found: error
+  turnip:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+      - name: Load versions
+        run: cat versions.env | grep -v '^#' >> "$GITHUB_ENV"
+      - name: Host packages
+        run: |
+          sudo apt-get update -q
+          sudo apt-get install -y -q ninja-build cmake glslang-tools flex bison clang libclang-dev unzip python3-pip
+          pip3 install --break-system-packages -q 'meson>=1.6' mako pyyaml packaging
+      - name: Cache toolchain and WDK
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/llvm-mingw
+            winsdk/.nuget
+          key: tc-${{ env.LLVM_MINGW }}-${{ env.NUGET_VER }}
+      - name: llvm-mingw
+        run: |
+          if [ ! -x ~/llvm-mingw/bin/clang ]; then
+            curl -sSLf --retry 5 -o lm.tar.xz "https://github.com/mstorsjo/llvm-mingw/releases/download/$LLVM_MINGW/llvm-mingw-$LLVM_MINGW-ucrt-ubuntu-22.04-x86_64.tar.xz"
+            mkdir -p ~/llvm-mingw && tar xf lm.tar.xz -C ~/llvm-mingw --strip-components=1 && rm lm.tar.xz
+          fi
+          echo "$HOME/llvm-mingw/bin" >> "$GITHUB_PATH"
+      - name: WDK / SDK headers
+        run: scripts/setup-winsdk.sh winsdk
+      - name: Build matching x86 vdrm-WDDM Turnip
+        run: bash r15-x86/build-aligned-turnip.sh
+      - uses: actions/upload-artifact@v4
+        with:
+          name: r15-aligned-turnip
+          path: aligned/
+          if-no-files-found: error
+  disk:
+    needs: [compile, turnip]
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    env:
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: r14-probe-*
+          merge-multiple: true
+          path: compiled
+      - uses: actions/download-artifact@v4
+        with:
+          name: r15-aligned-turnip
+          path: aligned
+      - name: Verify exact runtime and build isolated probe disk
+        run: |
+          set -euo pipefail
+          gh api repos/K9T7/droidvm-gpu-build/actions/artifacts/15961242339/zip > gl.zip
+          gh api repos/K9T7/droidvm-gpu-build/actions/artifacts/15960869084/zip > cl.zip
+          python3 r15-x86/assemble.py
+          sudo apt-get update -q
+          sudo apt-get install -y qemu-utils dosfstools mtools
+          truncate -s 512M /tmp/r14-fat.raw
+          mkfs.fat -F 32 -h 2048 -n R15_PROBES /tmp/r14-fat.raw
+          mcopy -s -i /tmp/r14-fat.raw R15Probe ::/
+          python3 - <<'PY'
+          import os,struct,shutil
+          size=os.path.getsize('/tmp/r14-fat.raw')//512
+          mbr=bytearray(512);mbr[440:444]=os.urandom(4)
+          mbr[446:462]=struct.pack('<B3sB3sII',0,bytes([32,33,0]),12,bytes([254,255,255]),2048,size)
+          mbr[510:512]=b'\x55\xaa'
+          with open('/tmp/r14.raw','wb') as f:
+              f.write(mbr);f.seek(2048*512)
+              with open('/tmp/r14-fat.raw','rb') as src:shutil.copyfileobj(src,f)
+          PY
+          mkdir dist
+          qemu-img convert -f raw -O qcow2 /tmp/r14.raw dist/Windows-GPU-R15-Probes.qcow2
+          qemu-img check dist/Windows-GPU-R15-Probes.qcow2
+          qemu-img compare -f raw -F qcow2 /tmp/r14.raw dist/Windows-GPU-R15-Probes.qcow2
+          qemu-img convert -f qcow2 -O raw dist/Windows-GPU-R15-Probes.qcow2 /tmp/check.raw
+          mkdir recovered
+          mcopy -s -i /tmp/check.raw@@1048576 ::/R15Probe recovered/
+          diff -r R15Probe recovered/R15Probe
+          python3 -m zipfile -c dist/DroidVM-R15-Probes.zip R15Probe
+          (cd dist && sha256sum *.qcow2 *.zip > SHA256SUMS.txt)
+      - uses: actions/upload-artifact@v4
+        with:
+          name: R14-multiarch-probes
+          path: dist/
+      - uses: softprops/action-gh-release@v2
+        with:
+          tag_name: r15-isolated-x86-probes
+          target_commitish: ${{ github.sha }}
+          name: R15 isolated x86 - matching VirtIO transport
+          prerelease: true
+          body: |
+            Diagnostic only. No driver installation or registry edits.
+            True I386 isolated probes and aligned x86 Turnip; preserve wire ABI checks and R4 synchronization. x64 clspv compiler retained. Existing R14.2 driver stays unchanged.
+            CI package checks are not device validation. System WGL/ICD registration and D3D compatibility are not claimed.
+          files: dist/*
+          fail_on_unmatched_files: true
