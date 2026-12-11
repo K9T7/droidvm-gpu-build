@@ -1,0 +1,25 @@
+# R15.3 Unified — stable reference for the tested device
+
+Sole recommended Windows graphics package for REDMAGIC 10S Pro / Adreno 830 under DroidVM. Driver **20.15.5.0**, all 15 functional workloads PASS EXIT_CODE=0 across ARM64, x64 and x86.
+
+[Offline QCOW2](https://github.com/K9T7/droidvm-gpu-build/releases/download/r15.3-unified-validation/Windows-GPU-R15.3-Unified.qcow2) · [EXE](https://github.com/K9T7/droidvm-gpu-build/releases/download/r15.3-unified-validation/DroidVM-GPU-Setup.exe) · [Diagnostic ZIP](https://github.com/K9T7/droidvm-gpu-build/releases/download/r15.3-unified-validation/DroidVM-R15.3-Probes.zip) · [Checksums](https://github.com/K9T7/droidvm-gpu-build/releases/download/r15.3-unified-validation/SHA256SUMS.txt)
+
+No previous GPU driver required on a compatible clean Windows ARM64 guest; existing system Vulkan/OpenCL loaders remain required. Install via SimpleFB, then fully shut down and boot with VirtIO GPU Native Context DRM/KGSL. If 20.15.5.0 already works, use diagnostics only; do not reinstall.
+
+## Validation
+
+| API | ARM64 | x64 | x86 |
+|---|---|---|---|
+| Vulkan 1.4.358 | PASS | PASS | PASS |
+| OpenCL compute | PASS | PASS | PASS |
+| Desktop OpenGL (WGL) | PASS | PASS | PASS |
+| GLES1 | PASS | PASS | PASS |
+| GLES2 | PASS | PASS | PASS |
+
+[Exact evidence](docs/VALIDATION-R15.3.md). R15.1 clean VM installation; R15.3 diagnostics passed on the identical signed driver. R15.3 installer preserves that exact package. Fresh R15.3 EXE installation, rollback, D3D regressions, long-term stability, other devices and complete API conformance pending. GLES tests use private installed EGL/GLES, ES 3.2 reported rather than fully certified. Test-signed, not WHQL.
+
+## Release policy
+
+Earlier GPU versions are superseded and not recommended for new installs. Assets and tags are retained because they are pinned build inputs or recovery artifacts. Do not delete them. R15.3 remains the baseline; future development must preserve it.
+
+Source: 50fdb96590949e4fcc57c3ef8a606e876f1b20a6. QCOW2 SHA256 505557ec368c3b4793965aae7981276393c77fa620032c9e4f4f41a437c34878.
