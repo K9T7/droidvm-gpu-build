@@ -6,7 +6,7 @@
 >
 > [Tutorial PT-BR](https://github.com/K9T7/DroidVM/blob/universal/docs/INSTALLATION.md) · [English guide](https://github.com/K9T7/DroidVM/blob/universal/docs/INSTALLATION.en.md). No previous GPU driver or repair download required. Older GPU releases are superseded, retained for build reproducibility and recovery.
 >
-> Test-signed, not WHQL. R15.1 clean install and R15.3 diagnostics on the identical signed package were device-tested. Fresh installation of the R15.3 EXE itself, rollback, current D3D, broader hardware and prolonged stability remain pending. [Exact release source](https://github.com/K9T7/droidvm-gpu-build/tree/50fdb96590949e4fcc57c3ef8a606e876f1b20a6) · [Build](https://github.com/K9T7/droidvm-gpu-build/actions/runs/48811017066). The default branch's experimental driver source below is not the validated release source.
+> Test-signed, not WHQL. Two separate VMs passed 15/15: R15.1 with updated diagnostics, then a reported fresh R15.3 installation using the installed probes. Rollback, current D3D, broader hardware and prolonged stability remain pending. [Exact release source](https://github.com/K9T7/droidvm-gpu-build/tree/50fdb96590949e4fcc57c3ef8a606e876f1b20a6) · [Build](https://github.com/K9T7/droidvm-gpu-build/actions/runs/48811017066). The default branch's experimental driver source below is not the validated release source.
 
 ## R15.3 quick start
 

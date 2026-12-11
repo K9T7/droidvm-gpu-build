@@ -1,6 +1,6 @@
 ## 2026-12-11 — R15.3 stable reference
 
-15/15 functional GPU tests passed, three architectures. Sole recommended package; previous releases superseded and retained as build inputs/recovery. No driver bytes changed relative to R15.1. Fresh R15.3 EXE and rollback pending.
+15/15 functional GPU tests passed, three architectures. Sole recommended package; previous releases superseded and retained as build inputs/recovery. No driver bytes changed relative to R15.1. Fresh R15.3 installation subsequently passed all 15 tests on a separate VM on the same device. Rollback pending.
 
 # GPU release changelog
 
