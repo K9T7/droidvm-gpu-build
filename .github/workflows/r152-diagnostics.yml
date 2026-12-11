@@ -94,7 +94,33 @@ jobs:
           cd dist
           sed -i 's/\r$//' SHA256SUMS.txt
           sha256sum -c SHA256SUMS.txt
-          unzip -q DroidVM-R15.2-Probes.zip
+          python3 - <<'PY'
+          from pathlib import Path, PurePosixPath
+          import zipfile, shutil, stat
+          seen=set()
+          with zipfile.ZipFile('DroidVM-R15.2-Probes.zip') as z:
+              for info in z.infolist():
+                  name=info.filename.replace('\\','/')
+                  p=PurePosixPath(name)
+                  if not p.parts or p.is_absolute() or p.parts[0]!='R152Probe' or '..' in p.parts or ':' in name:
+                      raise ValueError('unsafe archive member: '+name)
+                  if stat.S_ISLNK(info.external_attr >> 16):
+                      raise ValueError('symlink not allowed: '+name)
+                  dest=Path(*p.parts)
+                  if name.endswith('/') or info.is_dir():
+                      dest.mkdir(parents=True,exist_ok=True)
+                      continue
+                  if str(dest).casefold() in seen:
+                      raise ValueError('duplicate archive member: '+name)
+                  seen.add(str(dest).casefold())
+                  dest.parent.mkdir(parents=True,exist_ok=True)
+                  with z.open(info) as src, dest.open('xb') as out:
+                      shutil.copyfileobj(src,out)
+          required=['Test-Unified.ps1','r152-system-x86.exe','r152-system-x64.exe','r152-system-arm64.exe']
+          for n in required:
+              assert (Path('R152Probe')/n).is_file(), n
+          print('PASS Windows ZIP paths normalized and required probes verified')
+          PY
           sudo apt-get update -q
           sudo apt-get install -y qemu-utils dosfstools mtools
           truncate -s 128M /tmp/probe-fat.raw
