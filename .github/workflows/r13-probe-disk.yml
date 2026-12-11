@@ -1,0 +1,89 @@
+name: R13 isolated probes QCOW2
+on:
+  push:
+    branches: [work/r13-isolated-api-probes]
+    paths: ['.github/workflows/r13-probe-disk.yml']
+  workflow_dispatch:
+permissions:
+  actions: read
+  contents: write
+jobs:
+  disk:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Download exact validated probe bundle
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          test "$(gh api repos/K9T7/droidvm-gpu-build/actions/runs/48678480045 --jq .head_sha)" = 9e8f29cf845ecf1dec34bc994dd7565b566d1a04
+          test "$(gh api repos/K9T7/droidvm-gpu-build/actions/runs/48678480045 --jq .conclusion)" = success
+          gh api repos/K9T7/droidvm-gpu-build/actions/artifacts/16471440516/zip > artifact.zip
+          echo '7702dc5c92dd4c83031b2a97482aa8bc287979282c0231b6ffb744c58825d37c  artifact.zip' | sha256sum -c -
+          unzip -q artifact.zip -d bundle
+          cd bundle
+          sha256sum -c SHA256SUMS.txt
+          mkdir -p ../payload/R13Probe
+          unzip -q DroidVM-R13-API-Probes.zip -d ../payload/R13Probe
+          cd ..
+          python3 - <<'PY'
+          import hashlib,json,pathlib
+          root=pathlib.Path('payload/R13Probe')
+          m=json.loads((root/'manifest.json').read_text())
+          assert m['kind']=='isolated-test-only'
+          assert {p.relative_to(root).as_posix() for p in root.rglob('*') if p.is_file()}==set(m['files'])|{'manifest.json'}
+          for path,digest in m['files'].items():
+              assert hashlib.sha256((root/path).read_bytes()).hexdigest()==digest,path
+          print('All validated probe files match original manifest')
+          PY
+      - name: Create auxiliary FAT32 MBR disk
+        run: |
+          set -euo pipefail
+          sudo apt-get update -q
+          sudo apt-get install -y qemu-utils dosfstools mtools
+          mkdir -p dist
+          truncate -s 256M /tmp/probes-fat.raw
+          mkfs.fat -F 32 -h 2048 -n R13_PROBES /tmp/probes-fat.raw
+          mcopy -s -i /tmp/probes-fat.raw payload/R13Probe ::/
+          python3 - <<'PY'
+          import os,struct,shutil
+          size=os.path.getsize('/tmp/probes-fat.raw')//512
+          mbr=bytearray(512)
+          mbr[440:444]=os.urandom(4)
+          mbr[446:462]=struct.pack('<B3sB3sII',0,bytes([32,33,0]),12,bytes([254,255,255]),2048,size)
+          mbr[510:512]=b'\x55\xaa'
+          with open('/tmp/probes.raw','wb') as f:
+              f.write(mbr)
+              f.seek(2048*512)
+              with open('/tmp/probes-fat.raw','rb') as src: shutil.copyfileobj(src,f)
+          PY
+          qemu-img convert -f raw -O qcow2 /tmp/probes.raw dist/Windows-GPU-R13-Probes.qcow2
+          qemu-img check dist/Windows-GPU-R13-Probes.qcow2
+          qemu-img compare -f raw -F qcow2 /tmp/probes.raw dist/Windows-GPU-R13-Probes.qcow2
+          qemu-img convert -f qcow2 -O raw dist/Windows-GPU-R13-Probes.qcow2 /tmp/probes-check.raw
+          mkdir recovered
+          mcopy -s -i /tmp/probes-check.raw@@1048576 ::/R13Probe recovered/
+          diff -r payload/R13Probe recovered/R13Probe
+          cd dist
+          sha256sum Windows-GPU-R13-Probes.qcow2 > SHA256SUMS.txt
+      - uses: actions/upload-artifact@v4
+        with:
+          name: R13-probe-disk
+          path: dist/*
+          if-no-files-found: error
+      - uses: softprops/action-gh-release@v2
+        with:
+          tag_name: r13-isolated-probe-disk
+          target_commitish: ${{ github.sha }}
+          name: R13 experimental API probes - auxiliary QCOW2
+          prerelease: true
+          body: |
+            Auxiliary data disk, NOT a Windows boot disk or driver installer.
+            Keep R12.2 installed and VirtIO GPU enabled. Attach this QCOW2 as a secondary disk.
+            Volume label R13_PROBES; tests are in R13Probe.
+            Copy R13Probe to C:\R13Probe, then run Test-R13.ps1 in native ARM64 PowerShell 7 with -Test OpenCL or -Test GLES2.
+            Original CI-validated probe files, verified byte-for-byte after QCOW2 extraction. Device GPU workload acceptance is pending.
+            No registry, system DLL or installed GPU driver changes. Back up the VM before GPU workloads.
+          files: dist/*
+          fail_on_unmatched_files: true
