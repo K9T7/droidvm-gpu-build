@@ -1,0 +1,144 @@
+name: R16 Direct3D baseline diagnostics
+on:
+  push:
+    branches: [work/r16-direct3d-baseline]
+    paths: ['r16/**', '.github/workflows/r16-direct3d.yml']
+  workflow_dispatch:
+permissions:
+  contents: write
+jobs:
+  probes:
+    runs-on: windows-2022
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - name: Prepare diagnostic directory
+        shell: powershell
+        run: New-Item -ItemType Directory R16Probe
+      - name: Compile x86
+        shell: cmd
+        run: |
+          call "%ProgramFiles%\Microsoft Visual Studio\2022\Enterprise\Common7\Tools\VsDevCmd.bat" -arch=x86 -host_arch=x64
+          if errorlevel 1 exit /b 1
+          cl /nologo /EHsc /O2 /MT /std:c++17 /D_WIN32_WINNT=0x0A00 r16\probe.cpp /Fe:R16Probe\r16-d3d-x86.exe /link dxgi.lib user32.lib
+          if errorlevel 1 exit /b 1
+          R16Probe\r16-d3d-x86.exe --selftest
+          if errorlevel 1 exit /b 1
+      - name: Compile x64
+        shell: cmd
+        run: |
+          call "%ProgramFiles%\Microsoft Visual Studio\2022\Enterprise\Common7\Tools\VsDevCmd.bat" -arch=x64 -host_arch=x64
+          if errorlevel 1 exit /b 1
+          cl /nologo /EHsc /O2 /MT /std:c++17 /D_WIN32_WINNT=0x0A00 r16\probe.cpp /Fe:R16Probe\r16-d3d-x64.exe /link dxgi.lib user32.lib
+          if errorlevel 1 exit /b 1
+          R16Probe\r16-d3d-x64.exe --selftest
+          if errorlevel 1 exit /b 1
+      - name: Compile arm64
+        shell: cmd
+        run: |
+          call "%ProgramFiles%\Microsoft Visual Studio\2022\Enterprise\Common7\Tools\VsDevCmd.bat" -arch=arm64 -host_arch=x64
+          if errorlevel 1 exit /b 1
+          cl /nologo /EHsc /O2 /MT /std:c++17 /D_WIN32_WINNT=0x0A00 r16\probe.cpp /Fe:R16Probe\r16-d3d-arm64.exe /link dxgi.lib user32.lib
+          if errorlevel 1 exit /b 1
+      - name: Validate architecture, PowerShell and archive
+        shell: powershell
+        run: |
+          $ErrorActionPreference='Stop'
+          Copy-Item r16/Test-Direct3D.ps1,r16/README.txt,r153/Invoke-GpuProbe.ps1 R16Probe/
+          foreach($p in 'R16Probe/Test-Direct3D.ps1','R16Probe/Invoke-GpuProbe.ps1'){
+            $tokens=$null;$errors=$null
+            [void][System.Management.Automation.Language.Parser]::ParseFile((Resolve-Path $p),[ref]$tokens,[ref]$errors)
+            if($errors.Count){throw ($errors -join '; ')}
+          }
+          foreach($arch in 'arm64','x64','x86'){
+            $bytes=[IO.File]::ReadAllBytes((Resolve-Path "R16Probe/r16-d3d-$arch.exe"))
+            $offset=[BitConverter]::ToInt32($bytes,60)
+            $expected=@{arm64=0xaa64;x64=0x8664;x86=0x14c}[$arch]
+            if([BitConverter]::ToUInt16($bytes,$offset+4) -ne $expected){throw "PE machine mismatch $arch"}
+          }
+          . ./R16Probe/Invoke-GpuProbe.ps1
+          $r=Invoke-GpuProbe -Exe (Resolve-Path R16Probe/r16-d3d-x64.exe).Path -Arguments @('--selftest') -Directory (Resolve-Path R16Probe).Path
+          if($r.ExitCode -ne 0 -or !$r.Stdout.Contains('SELFTEST_PASS')){throw 'Process capture regression'}
+          New-Item -ItemType Directory dist | Out-Null
+          Compress-Archive -Path R16Probe -DestinationPath dist/DroidVM-R16-Direct3D.zip
+          Get-FileHash dist/DroidVM-R16-Direct3D.zip | ForEach-Object {"{0}  DroidVM-R16-Direct3D.zip" -f $_.Hash.ToLower()} | Set-Content dist/SHA256SUMS.txt
+      - uses: actions/upload-artifact@v4
+        with:
+          name: r16-d3d-baseline
+          path: dist/
+  disk:
+    needs: probes
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: r16-d3d-baseline
+          path: dist
+      - name: Assemble and verify diagnostic QCOW2
+        run: |
+          set -euo pipefail
+          cd dist
+          sed -i 's/\r$//' SHA256SUMS.txt
+          sha256sum -c SHA256SUMS.txt
+          python3 - <<'PY'
+          from pathlib import Path, PurePosixPath
+          import zipfile, shutil, stat
+          seen=set()
+          with zipfile.ZipFile('DroidVM-R16-Direct3D.zip') as z:
+              for info in z.infolist():
+                  name=info.filename.replace('\\','/')
+                  p=PurePosixPath(name)
+                  if not p.parts or p.is_absolute() or p.parts[0]!='R16Probe' or '..' in p.parts or ':' in name:
+                      raise ValueError('unsafe archive member: '+name)
+                  if stat.S_ISLNK(info.external_attr >> 16):
+                      raise ValueError('symlink not allowed: '+name)
+                  dest=Path(*p.parts)
+                  if name.endswith('/') or info.is_dir():
+                      dest.mkdir(parents=True,exist_ok=True)
+                      continue
+                  if str(dest).casefold() in seen:
+                      raise ValueError('duplicate archive member: '+name)
+                  seen.add(str(dest).casefold())
+                  dest.parent.mkdir(parents=True,exist_ok=True)
+                  with z.open(info) as src, dest.open('xb') as out:
+                      shutil.copyfileobj(src,out)
+          required=['Test-Direct3D.ps1','Invoke-GpuProbe.ps1','r16-d3d-x86.exe','r16-d3d-x64.exe','r16-d3d-arm64.exe']
+          for n in required:
+              assert (Path('R16Probe')/n).is_file(), n
+          print('PASS Windows ZIP paths normalized and required probes verified')
+          PY
+          sudo apt-get update -q
+          sudo apt-get install -y qemu-utils dosfstools mtools
+          truncate -s 128M /tmp/probe-fat.raw
+          mkfs.fat -F 32 -h 2048 -n R16_D3D /tmp/probe-fat.raw
+          mcopy -s -i /tmp/probe-fat.raw R16Probe ::/
+          python3 - <<'PY'
+          import os,struct,shutil
+          size=os.path.getsize('/tmp/probe-fat.raw')//512
+          mbr=bytearray(512)
+          mbr[440:444]=os.urandom(4)
+          mbr[446:462]=struct.pack('<B3sB3sII',0,bytes([32,33,0]),12,bytes([254,255,255]),2048,size)
+          mbr[510:512]=b'\x55\xaa'
+          with open('/tmp/probe.raw','wb') as f:
+              f.write(mbr);f.seek(2048*512)
+              with open('/tmp/probe-fat.raw','rb') as src:shutil.copyfileobj(src,f)
+          PY
+          qemu-img convert -f raw -O qcow2 /tmp/probe.raw Windows-GPU-R16-Direct3D.qcow2
+          qemu-img check Windows-GPU-R16-Direct3D.qcow2
+          qemu-img compare -f raw -F qcow2 /tmp/probe.raw Windows-GPU-R16-Direct3D.qcow2
+          qemu-img convert -f qcow2 -O raw Windows-GPU-R16-Direct3D.qcow2 /tmp/check.raw
+          mkdir /tmp/check
+          mcopy -s -i /tmp/check.raw@@1048576 ::/R16Probe /tmp/check/
+          diff -r R16Probe /tmp/check/R16Probe
+          rm -r R16Probe
+          sha256sum DroidVM-R16-Direct3D.zip Windows-GPU-R16-Direct3D.qcow2 > SHA256SUMS.txt
+      - uses: softprops/action-gh-release@v2
+        with:
+          tag_name: r16-direct3d-baseline
+          target_commitish: ${{ github.sha }}
+          name: R16 Direct3D baseline (diagnostics only)
+          prerelease: true
+          body: |
+            Diagnostic-only D3D9/10/11/12 probes for R15.3. Hardware adapter selected explicitly. No driver changes; device validation pending. Native PowerShell 5.1 or 7.
+          files: dist/*
+          fail_on_unmatched_files: true
