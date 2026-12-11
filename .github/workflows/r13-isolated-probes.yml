@@ -1,0 +1,59 @@
+name: R13 isolated OpenCL and GLES probes
+on:
+  push:
+    branches: ['work/r13-isolated-api-probes']
+    paths: ['r13-probes/**', '.github/workflows/r13-isolated-probes.yml']
+  workflow_dispatch:
+permissions:
+  contents: read
+  actions: read
+jobs:
+  assemble:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - name: Fetch exact existing artifacts (not the failed joint driver)
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          test "$GITHUB_REPOSITORY" = K9T7/droidvm-gpu-build
+          test "$(gh api repos/$GITHUB_REPOSITORY/actions/runs/47587660809 --jq .head_sha)" = a200f63c5234bf36f2dc49f4fb76f9ec9b9a3a5e
+          gh api repos/$GITHUB_REPOSITORY/actions/artifacts/15961242339/zip > gl.zip
+          gh api repos/$GITHUB_REPOSITORY/actions/artifacts/15960869084/zip > cl.zip
+          python3 r13-probes/assemble.py
+          sha256sum -c SHA256SUMS.txt
+      - uses: actions/upload-artifact@v4
+        with:
+          name: R13-isolated-probes
+          path: |
+            DroidVM-R13-API-Probes.zip
+            SHA256SUMS.txt
+          if-no-files-found: error
+  validate:
+    needs: assemble
+    runs-on: windows-11-arm
+    timeout-minutes: 12
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: R13-isolated-probes
+      - name: Parse PowerShell, compile native-process CSharp and run non-GPU ABI checks
+        shell: pwsh
+        run: |
+          $ErrorActionPreference='Stop'
+          if ([System.Runtime.InteropServices.RuntimeInformation]::ProcessArchitecture -ne 'Arm64') { throw 'Native runner required' }
+          Expand-Archive DroidVM-R13-API-Probes.zip candidate
+          $tokens=$null; $errors=$null
+          [void][System.Management.Automation.Language.Parser]::ParseFile((Resolve-Path candidate/Test-R13.ps1),[ref]$tokens,[ref]$errors)
+          if ($errors.Count) { throw ($errors -join '; ') }
+          Add-Type -Path (Resolve-Path candidate/OpenCLProbe.cs)
+          $root=(Resolve-Path candidate).Path
+          $cl=Join-Path $root 'opencl'
+          & "$cl/windows-flat-check-arm64.exe" "$cl/viogpucl_arm64.dll" 'viogpucl_vk_arm64.dll'
+          if ($LASTEXITCODE) { throw 'OpenCL ABI/compiler preflight failed' }
+          $gl=Join-Path $root 'opengl'
+          & "$gl/gles-probe-arm64.exe" --load-only $gl
+          if ($LASTEXITCODE) { throw 'GLES load-only failed' }
+          Write-Host 'PASS: compile and ABI only; Adreno GPU execution requires the reference phone.'
