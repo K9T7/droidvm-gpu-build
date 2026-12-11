@@ -1,0 +1,122 @@
+name: R14.2 unified x64 GPU installer
+on:
+  push:
+    branches: [work/r14.2-unified-x64]
+    paths: ['r142/**', '.github/workflows/r142-unified.yml']
+  workflow_dispatch:
+permissions:
+  actions: read
+  contents: write
+jobs:
+  package:
+    runs-on: windows-2022
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Fetch pinned base and sidecar artifacts
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $ErrorActionPreference='Stop'
+          gh release download r13-unified-native-candidate -R K9T7/droidvm-gpu-build -p DroidVM-GPU-driver.zip
+          if ($LASTEXITCODE) {throw 'R13 download failed'}
+          Rename-Item DroidVM-GPU-driver.zip r13.zip
+          gh release download r14.1-aligned-x64-probes -R K9T7/droidvm-gpu-build -p DroidVM-R14.1-Probes.zip
+          if ($LASTEXITCODE) {throw 'R14.1 download failed'}
+          Rename-Item DroidVM-R14.1-Probes.zip r141.zip
+          cmd /c 'gh api repos/K9T7/droidvm-gpu-build/actions/artifacts/15961242339/zip > gl.zip'
+          if ($LASTEXITCODE) {throw 'GL download failed'}
+          cmd /c 'gh api repos/K9T7/droidvm-gpu-build/actions/artifacts/15960869084/zip > cl.zip'
+          if ($LASTEXITCODE) {throw 'CL download failed'}
+          git init vk-headers
+          git -C vk-headers fetch --depth 1 https://github.com/KhronosGroup/Vulkan-Headers.git 6802bb4733b63ed5efd3adb308a6c885ef180ea1
+          if ($LASTEXITCODE) {throw 'Vulkan headers failed'}
+          git -C vk-headers checkout --detach FETCH_HEAD
+          git init cl-headers
+          git -C cl-headers fetch --depth 1 https://github.com/KhronosGroup/OpenCL-Headers.git 386ca390b2f52efeb3e1a55a500690eb8013f60e
+          if ($LASTEXITCODE) {throw 'CL headers failed'}
+          git -C cl-headers checkout --detach FETCH_HEAD
+          if ((git -C vk-headers rev-parse HEAD) -ne '6802bb4733b63ed5efd3adb308a6c885ef180ea1' -or (git -C cl-headers rev-parse HEAD) -ne '386ca390b2f52efeb3e1a55a500690eb8013f60e') {throw 'Header identity mismatch'}
+      - name: Compile x64 system-loader probes
+        shell: cmd
+        run: |
+          call "%ProgramFiles%\Microsoft Visual Studio\2022\Enterprise\Common7\Tools\VsDevCmd.bat" -arch=x64 -host_arch=x64
+          if errorlevel 1 exit /b 1
+          mkdir compiled
+          cl /nologo /EHsc /O2 /MT /std:c++17 /D_WIN32_WINNT=0x0A00 /Ivk-headers\include /Icl-headers r142\probe.cpp /Fe:compiled\r142-system-x64.exe
+          if errorlevel 1 exit /b 1
+          compiled\r142-system-x64.exe --selftest
+          if errorlevel 1 exit /b 1
+      - name: Compose pinned package
+        shell: pwsh
+        run: |
+          python r142/prepare.py
+          if ($LASTEXITCODE) {throw 'Composition failed'}
+          Copy-Item r142/Test-NativeCL.ps1 stage/probes/
+      - name: Locate WDK tools
+        shell: pwsh
+        run: ./scripts/r12-vulkan-tools.ps1
+      - name: Verify catalog and build single installer
+        shell: pwsh
+        run: ./r142/sign-build.ps1
+      - uses: actions/upload-artifact@v4
+        with:
+          name: R142-unified-package
+          path: dist/
+          if-no-files-found: error
+  disk:
+    needs: package
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: R142-unified-package
+          path: dist
+      - name: Verify and assemble offline QCOW2
+        run: |
+          set -euo pipefail
+          cd dist
+          sed -i 's/\r$//' SHA256SUMS.txt
+          sha256sum -c SHA256SUMS.txt
+          sudo apt-get update -q
+          sudo apt-get install -y qemu-utils dosfstools mtools
+          truncate -s 512M /tmp/r13-fat.raw
+          mkfs.fat -F 32 -h 2048 -n WINGPU_R142 /tmp/r13-fat.raw
+          mcopy -i /tmp/r13-fat.raw DroidVM-GPU-Setup.exe ::/
+          python3 - <<'PY'
+          import os,struct,shutil
+          size=os.path.getsize('/tmp/r13-fat.raw')//512
+          mbr=bytearray(512)
+          mbr[440:444]=os.urandom(4)
+          mbr[446:462]=struct.pack('<B3sB3sII',0,bytes([32,33,0]),12,bytes([254,255,255]),2048,size)
+          mbr[510:512]=b'\x55\xaa'
+          with open('/tmp/r13.raw','wb') as f:
+              f.write(mbr);f.seek(2048*512)
+              with open('/tmp/r13-fat.raw','rb') as src:shutil.copyfileobj(src,f)
+          PY
+          qemu-img convert -f raw -O qcow2 /tmp/r13.raw Windows-GPU-R14.2-Unified.qcow2
+          qemu-img check Windows-GPU-R14.2-Unified.qcow2
+          qemu-img compare -f raw -F qcow2 /tmp/r13.raw Windows-GPU-R14.2-Unified.qcow2
+          qemu-img convert -f qcow2 -O raw Windows-GPU-R14.2-Unified.qcow2 /tmp/check.raw
+          mcopy -i /tmp/check.raw@@1048576 ::/DroidVM-GPU-Setup.exe /tmp/check.exe
+          cmp DroidVM-GPU-Setup.exe /tmp/check.exe
+          sha256sum DroidVM-GPU-Setup.exe DroidVM-GPU-driver.zip Windows-GPU-R14.2-Unified.qcow2 > SHA256SUMS.txt
+      - uses: actions/upload-artifact@v4
+        with:
+          name: R142-unified-complete
+          path: dist/
+      - uses: softprops/action-gh-release@v2
+        with:
+          tag_name: r14.2-unified-x64-candidate
+          target_commitish: ${{ github.sha }}
+          name: R14.2 Unified ARM64 and x64 - experimental candidate
+          prerelease: true
+          body: |
+            Experimental upgrade from R13 Unified. Exact R13 core and R14.1 tested x64 payload, hybrid Vulkan/OpenGL/OpenCL registration. No public Windows loaders replaced. x64 system loaders/WGL and native regressions still require device tests. Backup and use SimpleFB. No x86 or additional D3D claim.
+          files: dist/*
+          fail_on_unmatched_files: true
