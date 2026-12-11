@@ -16,7 +16,7 @@ No previous GPU driver required on a compatible clean Windows ARM64 guest; exist
 | GLES1 | PASS | PASS | PASS |
 | GLES2 | PASS | PASS | PASS |
 
-[Exact evidence](docs/VALIDATION-R15.3.md). R15.1 clean VM installation; R15.3 diagnostics passed on the identical signed driver. R15.3 installer preserves that exact package. Fresh R15.3 EXE installation, rollback, D3D regressions, long-term stability, other devices and complete API conformance pending. GLES tests use private installed EGL/GLES, ES 3.2 reported rather than fully certified. Test-signed, not WHQL.
+[Exact evidence](https://github.com/K9T7/droidvm-gpu-build/blob/gpu-3d-build/docs/VALIDATION-R15.3.md). Two full 15/15 runs on separate VMs on the reference device: first on the identical R15.1 signed driver, then following the owner's reported clean R15.3 installation using the installed probes. Fresh-install acceptance passed. Rollback, D3D regressions, long-term stability, other devices and complete API conformance remain pending. GLES tests use private installed EGL/GLES, ES 3.2 reported rather than fully certified. Test-signed, not WHQL.
 
 ## Release policy
 

@@ -41,6 +41,16 @@ All 15 workloads and process exit codes passed in a single run. The prior empty 
 - GLES1 and GLES2: installed private EGL/GLES libraries, EGL 1.4, correct hardware renderer, pixel readback RGBA=255,0,0,255, swap and cleanup successful. GLES1 reports ES-CM 1.1; GLES2 shader workload reports ES 3.2. This is not full ES 3.2 conformance.
 - Missing optional Vulkan layer registry entries produced warnings but did not prevent device discovery or workloads. PnP manifest discovery succeeded without private environment overrides.
 
+## Second run — fresh R15.3 installation (2026-12-11)
+
+The device owner reported creating another clean VM and installing R15.3, then ran the installed R15.3 probes using the supplied native Windows PowerShell command. The new log, independently inspected from the uploaded text, contains 15 distinct RESULT lines, all PASS EXIT_CODE=0, with driver 20.15.5.0 and adapter status OK. Vulkan and OpenCL each completed 256/256 on all three architectures; all WGL/GLES tests passed. The second run has distinct runtime context addresses from the earlier log.
+
+- Pasted log SHA256: b21530bfafa17642aaa602b72ec0ee1291a42ff85c5ec96aaddf05d4d603fa30
+- Fresh install acceptance: PASS (device-owner report plus successful installed diagnostic run).
+- Two full 15/15 runs on separate VMs on the same reference device; this is not multi-device validation.
+- GPU Copy and Huge Pages were requested for this run; the guest API log does not independently establish those host settings. Earlier owner report confirms GPU Copy worked and toggling Huge Pages resolved a starting issue; no performance comparison or permanent fix established.
+- No change to the release binaries, catalog or certificate.
+
 ## Remaining acceptance
 
-Fresh installation of the R15.3 installer itself, rollback, longer stability/performance testing, game compatibility and expanded Direct3D tests remain pending. The R15.1 fresh-install path has prior device evidence; R15.3 retains its signed package. The existing system Vulkan/OpenCL loaders are required. No WHQL or independent API conformance claim. Keep the working VM backup.
+Rollback, longer stability/performance testing, game compatibility and expanded Direct3D tests remain pending. The R15.1 fresh-install path has prior device evidence; R15.3 retains its signed package. The existing system Vulkan/OpenCL loaders are required. No WHQL or independent API conformance claim. Keep the working VM backup.

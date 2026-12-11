@@ -2,7 +2,7 @@ name: Promote validated R15.3 reference and archive superseded releases
 on:
   push:
     branches: [gpu-3d-build]
-    paths: ['.github/workflows/promote-r153-reference.yml']
+    paths: ['.github/workflows/promote-r153-reference.yml', 'docs/RELEASE-R15.3.md']
   workflow_dispatch:
 permissions:
   contents: write
@@ -22,7 +22,7 @@ jobs:
           tag=r15.3-unified-validation
           test "$(gh api "repos/$GITHUB_REPOSITORY/releases/tags/$tag" --jq '.assets[] | select(.name=="Windows-GPU-R15.3-Unified.qcow2") | .digest')" = sha256:505557ec368c3b4793965aae7981276393c77fa620032c9e4f4f41a437c34878
           test "$(gh api "repos/$GITHUB_REPOSITORY/releases/tags/$tag" --jq '.assets[] | select(.name=="DroidVM-GPU-Setup.exe") | .digest')" = sha256:ce309ba3772f8d813a52b5300504939d9313a26d38945ff7ea77211dfa662d22
-          gh release edit "$tag" --repo "$GITHUB_REPOSITORY" --title 'R15.3 Unified | stable reference | 15/15 validated' --prerelease=false --latest --notes-file docs/RELEASE-R15.3.md
+          gh release edit "$tag" --repo "$GITHUB_REPOSITORY" --title 'R15.3 Unified | clean install validated | 15/15' --prerelease=false --latest --notes-file docs/RELEASE-R15.3.md
           for old in r15.2-loader-diagnostics r15.1-unified-triarch-candidate r15-isolated-x86-probes r14.2.1-unified-x64-installer-fix r14.2-unified-x64-candidate r14.1-aligned-x64-probes r14-isolated-multiarch-probes r13.1-native-opencl r13-unified-native-candidate r13-isolated-probe-disk r12-vulkan-fix2-retry r12-installer-fix1 wingpu-a830-48029114197 wingpu-a830-48019656976 wingpu-a830-47947697748 wingpu-a830-47934623670 wingpu-a830-47922401048 wingpu-a830-47915988304 wingpu-a830-47895744256 wingpu-a830-47834889533 wingpu-a830-47724893450; do
             title="$(gh release view "$old" -R "$GITHUB_REPOSITORY" --json name --jq .name)"
             case "$title" in
