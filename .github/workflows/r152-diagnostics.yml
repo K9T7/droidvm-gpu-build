@@ -1,0 +1,132 @@
+name: R15.2 system loader diagnostic correction
+on:
+  push:
+    branches: [work/r15.2-loader-diagnostics]
+    paths: ['r152/**', '.github/workflows/r152-diagnostics.yml']
+  workflow_dispatch:
+permissions:
+  contents: write
+jobs:
+  probes:
+    runs-on: windows-2022
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - name: Fetch exact validated R15.1 package and headers
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $ErrorActionPreference='Stop'
+          gh release download r15.1-unified-triarch-candidate -R K9T7/droidvm-gpu-build -p DroidVM-GPU-driver.zip
+          if ($LASTEXITCODE) {throw 'R15.1 download failed'}
+          if ((Get-FileHash DroidVM-GPU-driver.zip).Hash -ne '13ef03be5b755e81ec61b143d2cebc0740362dd64e5d9b75a13b996ec3938d09') {throw 'R15.1 archive mismatch'}
+          Expand-Archive DroidVM-GPU-driver.zip stage
+          git init vk-headers
+          git -C vk-headers fetch --depth 1 https://github.com/KhronosGroup/Vulkan-Headers.git 6802bb4733b63ed5efd3adb308a6c885ef180ea1
+          if ($LASTEXITCODE) {throw 'Vulkan headers failed'}
+          git -C vk-headers checkout --detach FETCH_HEAD
+          git init cl-headers
+          git -C cl-headers fetch --depth 1 https://github.com/KhronosGroup/OpenCL-Headers.git 386ca390b2f52efeb3e1a55a500690eb8013f60e
+          if ($LASTEXITCODE) {throw 'CL headers failed'}
+          git -C cl-headers checkout --detach FETCH_HEAD
+          if ((git -C vk-headers rev-parse HEAD) -ne '6802bb4733b63ed5efd3adb308a6c885ef180ea1' -or (git -C cl-headers rev-parse HEAD) -ne '386ca390b2f52efeb3e1a55a500690eb8013f60e') {throw 'Header identity mismatch'}
+      - name: Compile x86 and test mapped system loader
+        shell: cmd
+        run: |
+          call "%ProgramFiles%\Microsoft Visual Studio\2022\Enterprise\Common7\Tools\VsDevCmd.bat" -arch=x86 -host_arch=x64
+          if errorlevel 1 exit /b 1
+          cl /nologo /EHsc /O2 /MT /std:c++17 /D_WIN32_WINNT=0x0A00 /Ivk-headers\include /Icl-headers r152\probe.cpp /Fe:stage\probes\r152-system-x86.exe
+          if errorlevel 1 exit /b 1
+          stage\probes\r152-system-x86.exe --loader-selftest
+          if errorlevel 1 exit /b 1
+      - name: Compile x64 and test mapped system loader
+        shell: cmd
+        run: |
+          call "%ProgramFiles%\Microsoft Visual Studio\2022\Enterprise\Common7\Tools\VsDevCmd.bat" -arch=x64 -host_arch=x64
+          if errorlevel 1 exit /b 1
+          cl /nologo /EHsc /O2 /MT /std:c++17 /D_WIN32_WINNT=0x0A00 /Ivk-headers\include /Icl-headers r152\probe.cpp /Fe:stage\probes\r152-system-x64.exe
+          if errorlevel 1 exit /b 1
+          stage\probes\r152-system-x64.exe --loader-selftest
+          if errorlevel 1 exit /b 1
+      - name: Compile native ARM64
+        shell: cmd
+        run: |
+          call "%ProgramFiles%\Microsoft Visual Studio\2022\Enterprise\Common7\Tools\VsDevCmd.bat" -arch=arm64 -host_arch=x64
+          if errorlevel 1 exit /b 1
+          cl /nologo /EHsc /O2 /MT /std:c++17 /D_WIN32_WINNT=0x0A00 /Ivk-headers\include /Icl-headers r152\probe.cpp /Fe:stage\probes\r152-system-arm64.exe
+          if errorlevel 1 exit /b 1
+      - name: Verify PowerShell 5.1 syntax and package diagnostics only
+        shell: powershell
+        run: |
+          $ErrorActionPreference='Stop'
+          Copy-Item r152/Test-Unified.ps1 stage/probes/Test-Unified.ps1 -Force
+          Copy-Item r152/README.txt stage/probes/README.txt -Force
+          $tokens=$null;$errors=$null
+          [void][System.Management.Automation.Language.Parser]::ParseFile((Resolve-Path stage/probes/Test-Unified.ps1),[ref]$tokens,[ref]$errors)
+          if($errors.Count){throw ($errors -join '; ')}
+          foreach($arch in 'arm64','x64','x86'){
+            $path="stage/probes/r152-system-$arch.exe"
+            $bytes=[IO.File]::ReadAllBytes((Resolve-Path $path))
+            $offset=[BitConverter]::ToInt32($bytes,60)
+            $expected=@{arm64=0xaa64;x64=0x8664;x86=0x14c}[$arch]
+            if([BitConverter]::ToUInt16($bytes,$offset+4) -ne $expected){throw "PE machine mismatch $arch"}
+          }
+          New-Item -ItemType Directory dist | Out-Null
+          Rename-Item stage/probes R152Probe
+          Compress-Archive -Path stage/R152Probe -DestinationPath dist/DroidVM-R15.2-Probes.zip
+          Get-FileHash dist/DroidVM-R15.2-Probes.zip | ForEach-Object {"{0}  DroidVM-R15.2-Probes.zip" -f $_.Hash.ToLower()} | Set-Content dist/SHA256SUMS.txt
+      - uses: actions/upload-artifact@v4
+        with:
+          name: r152-diagnostics
+          path: dist/
+  disk:
+    needs: probes
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: r152-diagnostics
+          path: dist
+      - name: Assemble and verify diagnostic QCOW2
+        run: |
+          set -euo pipefail
+          cd dist
+          sed -i 's/\r$//' SHA256SUMS.txt
+          sha256sum -c SHA256SUMS.txt
+          unzip -q DroidVM-R15.2-Probes.zip
+          sudo apt-get update -q
+          sudo apt-get install -y qemu-utils dosfstools mtools
+          truncate -s 128M /tmp/probe-fat.raw
+          mkfs.fat -F 32 -h 2048 -n R152_PROBES /tmp/probe-fat.raw
+          mcopy -s -i /tmp/probe-fat.raw R152Probe ::/
+          python3 - <<'PY'
+          import os,struct,shutil
+          size=os.path.getsize('/tmp/probe-fat.raw')//512
+          mbr=bytearray(512)
+          mbr[440:444]=os.urandom(4)
+          mbr[446:462]=struct.pack('<B3sB3sII',0,bytes([32,33,0]),12,bytes([254,255,255]),2048,size)
+          mbr[510:512]=b'\x55\xaa'
+          with open('/tmp/probe.raw','wb') as f:
+              f.write(mbr);f.seek(2048*512)
+              with open('/tmp/probe-fat.raw','rb') as src:shutil.copyfileobj(src,f)
+          PY
+          qemu-img convert -f raw -O qcow2 /tmp/probe.raw Windows-GPU-R15.2-Probes.qcow2
+          qemu-img check Windows-GPU-R15.2-Probes.qcow2
+          qemu-img compare -f raw -F qcow2 /tmp/probe.raw Windows-GPU-R15.2-Probes.qcow2
+          qemu-img convert -f qcow2 -O raw Windows-GPU-R15.2-Probes.qcow2 /tmp/check.raw
+          mkdir /tmp/check
+          mcopy -s -i /tmp/check.raw@@1048576 ::/R152Probe /tmp/check/
+          diff -r R152Probe /tmp/check/R152Probe
+          rm -r R152Probe
+          sha256sum DroidVM-R15.2-Probes.zip Windows-GPU-R15.2-Probes.qcow2 > SHA256SUMS.txt
+      - uses: softprops/action-gh-release@v2
+        with:
+          tag_name: r15.2-loader-diagnostics
+          target_commitish: ${{ github.sha }}
+          name: R15.2 loader diagnostics (no driver changes)
+          prerelease: true
+          body: |
+            Fixes overly strict logical-path assertion by checking actual mapped system image. Test R15.1 installed driver 20.15.5.0 with VirtIO GPU. No installation, no loader overrides. Device validation still pending. Supports native Windows PowerShell 5.1 or 7.
+          files: dist/*
+          fail_on_unmatched_files: true
