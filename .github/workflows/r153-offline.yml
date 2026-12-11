@@ -1,0 +1,119 @@
+name: R15.3 exact signed driver offline installer
+on:
+  push:
+    branches: [work/r15.3-offline-final]
+    paths: ['r153/**', '.github/workflows/r153-offline.yml']
+  workflow_dispatch:
+permissions:
+  contents: write
+jobs:
+  package:
+    runs-on: windows-2022
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+      - name: Fetch pinned validated artifacts
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $ErrorActionPreference='Stop'
+          gh release download r15.1-unified-triarch-candidate -R K9T7/droidvm-gpu-build -p DroidVM-GPU-driver.zip
+          if ($LASTEXITCODE) {throw 'R15.1 download failed'}
+          if ((Get-FileHash DroidVM-GPU-driver.zip).Hash -ne '13ef03be5b755e81ec61b143d2cebc0740362dd64e5d9b75a13b996ec3938d09') {throw 'Driver archive mismatch'}
+          Expand-Archive DroidVM-GPU-driver.zip stage
+          gh release download r15.2-loader-diagnostics -R K9T7/droidvm-gpu-build -p DroidVM-R15.2-Probes.zip
+          if ($LASTEXITCODE) {throw 'Diagnostics download failed'}
+          if ((Get-FileHash DroidVM-R15.2-Probes.zip).Hash -ne '5b0f8ce170ed09de2f267edc2c7f5840c088ee187c90c7ba059a85e2b7113934') {throw 'Diagnostics archive mismatch'}
+          Expand-Archive DroidVM-R15.2-Probes.zip diagnostics
+      - name: Verify native PowerShell 5.1 process capture
+        shell: powershell
+        run: |
+          $ErrorActionPreference='Stop'
+          . ./r153/Invoke-GpuProbe.ps1
+          foreach($code in 0,7){
+            $r=Invoke-GpuProbe -Exe "$env:SystemRoot\System32\cmd.exe" -Arguments @('/d','/c',('"echo STDOUT_MARKER & echo STDERR_MARKER 1>&2 & exit /b '+$code+'"')) -Directory (Get-Location).Path
+            if($r.ExitCode -ne $code -or !$r.Stdout.Contains('STDOUT_MARKER') -or !$r.Stderr.Contains('STDERR_MARKER')){throw 'Process capture regression'}
+            Write-Host "PROCESS_CAPTURE_PASS exit=$code"
+          }
+          foreach($p in 'r153/Test-Unified.ps1','r153/Invoke-GpuProbe.ps1','stage/install.ps1','stage/uninstall.ps1'){
+            $tokens=$null;$errors=$null
+            [void][System.Management.Automation.Language.Parser]::ParseFile((Resolve-Path $p),[ref]$tokens,[ref]$errors)
+            if($errors.Count){throw ($errors -join '; ')}
+          }
+      - name: Preserve exact signed package and replace diagnostics only
+        shell: pwsh
+        run: |
+          $ErrorActionPreference='Stop'
+          $hashes=@{}
+          foreach($f in @(Get-ChildItem stage/driver -File)+@(Get-Item stage/DroidVM-GPU-Test.cer,stage/install.ps1,stage/uninstall.ps1,stage/Vendor.ps1)){$hashes[$f.FullName]=(Get-FileHash $f.FullName).Hash}
+          Copy-Item diagnostics/R152Probe/* stage/probes/ -Force
+          Copy-Item r153/Test-Unified.ps1,r153/Invoke-GpuProbe.ps1,r153/Test-GPU.cmd stage/probes/ -Force
+          Copy-Item r153/README-install.txt stage/README-install.txt -Force
+          Copy-Item r153/setup.iss stage/setup.iss
+          foreach($p in $hashes.Keys){if((Get-FileHash $p).Hash -ne $hashes[$p]){throw "Driver payload changed: $p"}}
+          New-Item -ItemType Directory dist | Out-Null
+          $iscc=Join-Path ([Environment]::GetEnvironmentVariable('ProgramFiles(x86)')) 'Inno Setup 6\ISCC.exe'
+          if(!(Test-Path $iscc)){choco install innosetup -y --no-progress;if($LASTEXITCODE){throw 'Inno Setup failed'}}
+          Push-Location stage
+          try{& $iscc /Q /DAppVersion=15.3.0 setup.iss;if($LASTEXITCODE){throw 'Installer build failed'}}finally{Pop-Location}
+          Copy-Item stage/DroidVM-GPU-Setup.exe dist/
+          Compress-Archive -Path stage/driver,stage/DroidVM-GPU-Test.cer,stage/Vendor.ps1,stage/install.ps1,stage/uninstall.ps1,stage/probes,stage/README-install.txt,stage/LICENSE.txt -DestinationPath dist/DroidVM-GPU-driver.zip
+          Compress-Archive -Path stage/probes -DestinationPath dist/DroidVM-R15.3-Probes.zip
+          Get-ChildItem dist -File|ForEach-Object {"{0}  {1}" -f (Get-FileHash $_.FullName).Hash.ToLower(),$_.Name}|Set-Content dist/SHA256SUMS.txt
+      - uses: actions/upload-artifact@v4
+        with:
+          name: R153-unified-package
+          path: dist/
+  disk:
+    needs: package
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: R153-unified-package
+          path: dist
+      - name: Verify and assemble offline QCOW2
+        run: |
+          set -euo pipefail
+          cd dist
+          sed -i 's/\r$//' SHA256SUMS.txt
+          sha256sum -c SHA256SUMS.txt
+          sudo apt-get update -q
+          sudo apt-get install -y qemu-utils dosfstools mtools
+          truncate -s 512M /tmp/r13-fat.raw
+          mkfs.fat -F 32 -h 2048 -n WINGPU_R153 /tmp/r13-fat.raw
+          mcopy -i /tmp/r13-fat.raw DroidVM-GPU-Setup.exe ::/
+          python3 - <<'PY'
+          import os,struct,shutil
+          size=os.path.getsize('/tmp/r13-fat.raw')//512
+          mbr=bytearray(512)
+          mbr[440:444]=os.urandom(4)
+          mbr[446:462]=struct.pack('<B3sB3sII',0,bytes([32,33,0]),12,bytes([254,255,255]),2048,size)
+          mbr[510:512]=b'\x55\xaa'
+          with open('/tmp/r13.raw','wb') as f:
+              f.write(mbr);f.seek(2048*512)
+              with open('/tmp/r13-fat.raw','rb') as src:shutil.copyfileobj(src,f)
+          PY
+          qemu-img convert -f raw -O qcow2 /tmp/r13.raw Windows-GPU-R15.3-Unified.qcow2
+          qemu-img check Windows-GPU-R15.3-Unified.qcow2
+          qemu-img compare -f raw -F qcow2 /tmp/r13.raw Windows-GPU-R15.3-Unified.qcow2
+          qemu-img convert -f qcow2 -O raw Windows-GPU-R15.3-Unified.qcow2 /tmp/check.raw
+          mcopy -i /tmp/check.raw@@1048576 ::/DroidVM-GPU-Setup.exe /tmp/check.exe
+          cmp DroidVM-GPU-Setup.exe /tmp/check.exe
+          sha256sum DroidVM-GPU-Setup.exe DroidVM-GPU-driver.zip DroidVM-R15.3-Probes.zip Windows-GPU-R15.3-Unified.qcow2 > SHA256SUMS.txt
+      - uses: actions/upload-artifact@v4
+        with:
+          name: R153-unified-complete
+          path: dist/
+      - uses: softprops/action-gh-release@v2
+        with:
+          tag_name: r15.3-unified-validation
+          target_commitish: ${{ github.sha }}
+          name: R15.3 Unified - offline validation candidate
+          prerelease: true
+          body: |
+            Same exact R15.1 driver and certificate; corrected diagnostics and PowerShell 5.1 process capture. No prior driver or network needed on a compatible clean VM. Existing installations should use diagnostic ZIP, not reinstall. Device regression and rollback pending.
+          files: dist/*
+          fail_on_unmatched_files: true
