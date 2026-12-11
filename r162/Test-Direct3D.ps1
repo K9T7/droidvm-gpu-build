@@ -11,9 +11,11 @@ $reg=Get-ItemProperty -LiteralPath "HKLM:\SYSTEM\CurrentControlSet\Control\Class
 $root=Split-Path $reg.VulkanDriverName
 $native=@($reg.UserModeDriverName)
 $wow=@($reg.UserModeDriverNameWow)
-foreach($pair in @(@($native,'dx11um_hybrid.dll','dx12um_hybrid.dll'),@($wow,'dx11um_virtio_x86.dll','dx12um_virtio_x86.dll'))){
-    if($pair[0].Count -ne 4 -or $pair[0][1] -ine (Join-Path $root $pair[1]) -or $pair[0][2] -ine (Join-Path $root $pair[1]) -or $pair[0][3] -ine (Join-Path $root $pair[2])){throw 'Direct3D registration mismatch'}
+function Assert-D3DSlots([string[]]$slots,[string]$d11,[string]$d12){
+    if($slots.Count -ne 4 -or $slots[1] -ine (Join-Path $root $d11) -or $slots[2] -ine (Join-Path $root $d11) -or $slots[3] -ine (Join-Path $root $d12)){throw "Direct3D registration mismatch: $d11"}
 }
+Assert-D3DSlots -slots $native -d11 'dx11um_hybrid.dll' -d12 'dx12um_hybrid.dll'
+Assert-D3DSlots -slots $wow -d11 'dx11um_virtio_x86.dll' -d12 'dx12um_virtio_x86.dll'
 $log=Join-Path $env:TEMP 'DroidVM-R162-Direct3D.txt'
 $gpu|Format-List Name,DriverVersion,Status|Out-String|Set-Content $log
 $targets=if($Arch -eq 'All'){@('arm64','x64','x86')}else{@($Arch)}
