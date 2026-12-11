@@ -1,0 +1,64 @@
+name: R16.1 multiarchitecture Direct3D UMD experiments
+on:
+  push:
+    branches: [work/r16.1-d3d-multiarch]
+    paths: ['r161/**', '.github/workflows/r161-d3d-umd.yml']
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  umd:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        arch: [x64, x86]
+        family: [d3d11, d3d12]
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Load versions
+        run: cat versions.env | grep -v '^#' >> "$GITHUB_ENV"
+
+      - name: Host packages
+        run: |
+          sudo apt-get update -q
+          sudo apt-get install -y -q ninja-build cmake glslang-tools flex bison clang libclang-dev unzip python3-pip
+          pip3 install --break-system-packages -q 'meson>=1.6' mako pyyaml packaging
+          mkdir -p "$HOME/bin" && ln -sf "$(command -v clang)" "$HOME/bin/clang-cl"
+          echo "$HOME/bin" >> "$GITHUB_PATH"
+
+      - name: Cache toolchain and WDK
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/llvm-mingw
+            winsdk/.nuget
+          key: tc-${{ env.LLVM_MINGW }}-${{ env.NUGET_VER }}
+
+      - name: llvm-mingw
+        run: |
+          if [ ! -x ~/llvm-mingw/bin/clang ]; then
+            curl -sSLf --retry 5 -o lm.tar.xz \
+              "https://github.com/mstorsjo/llvm-mingw/releases/download/$LLVM_MINGW/llvm-mingw-$LLVM_MINGW-ucrt-ubuntu-22.04-x86_64.tar.xz"
+            mkdir -p ~/llvm-mingw && tar xf lm.tar.xz -C ~/llvm-mingw --strip-components=1 && rm lm.tar.xz
+          fi
+          echo "$HOME/llvm-mingw/bin" >> "$GITHUB_PATH"
+
+      - name: WDK / SDK headers from NuGet
+        run: scripts/setup-winsdk.sh winsdk
+
+      - name: Fetch sources
+        run: scripts/fetch-sources.sh
+
+      - name: Build only new user-mode driver
+        env:
+          ARCH: ${{ matrix.arch }}
+          FAMILY: ${{ matrix.family }}
+        run: bash r161/build-umd.sh
+      - uses: actions/upload-artifact@v4
+        with:
+          name: r161-${{ matrix.family }}-${{ matrix.arch }}-unsigned
+          path: dist/
+          if-no-files-found: error
