@@ -1,0 +1,110 @@
+name: R13.1 native OpenCL auxiliary disk
+on:
+  push:
+    branches: [work/r13.1-opencl-native]
+    paths: ['r13.1/**', '.github/workflows/r131-opencl.yml']
+  workflow_dispatch:
+permissions:
+  actions: read
+  contents: write
+jobs:
+  assemble:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - name: Fetch exact CI-validated runtime
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          test "$(gh api repos/K9T7/droidvm-gpu-build/actions/runs/48678480045 --jq .conclusion)" = success
+          gh api repos/K9T7/droidvm-gpu-build/actions/artifacts/16471440516/zip > artifact.zip
+          python3 r13.1/assemble.py
+      - uses: actions/upload-artifact@v4
+        with:
+          name: r131-native-opencl-payload
+          path: payload/
+          if-no-files-found: error
+  validate:
+    needs: assemble
+    runs-on: windows-11-arm
+    timeout-minutes: 10
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: r131-native-opencl-payload
+          path: payload
+      - name: Verify payload and native scripts
+        shell: pwsh
+        run: |
+          $ErrorActionPreference='Stop'
+          $root=(Resolve-Path payload/R13OpenCL).Path
+          foreach($name in 'Install-OpenCL.ps1','Test-OpenCL.ps1') {
+            $tokens=$null;$errors=$null
+            [void][System.Management.Automation.Language.Parser]::ParseFile((Join-Path $root $name),[ref]$tokens,[ref]$errors)
+            if ($errors.Count) {throw ($errors -join '; ')}
+          }
+          Add-Type -Path (Join-Path $root 'OpenCLProbe.cs')
+          $m=Get-Content "$root/manifest.json" -Raw | ConvertFrom-Json
+          foreach($e in $m.files.PSObject.Properties) {
+            if ((Get-FileHash (Join-Path $root $e.Name)).Hash -ne $e.Value) {throw "Hash mismatch $($e.Name)"}
+          }
+          & "$root/Install-OpenCL.ps1" -Action Status
+          Write-Host 'PASS script parsing, compile, payload integrity, read-only status; device install pending'
+  disk:
+    needs: validate
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: r131-native-opencl-payload
+          path: payload
+      - name: Make and verify FAT32 data disk
+        run: |
+          set -euo pipefail
+          sudo apt-get update -q
+          sudo apt-get install -y qemu-utils dosfstools mtools
+          mkdir dist recovered
+          truncate -s 256M /tmp/cl-fat.raw
+          mkfs.fat -F 32 -h 2048 -n R131_CL /tmp/cl-fat.raw
+          mcopy -s -i /tmp/cl-fat.raw payload/R13OpenCL ::/
+          python3 - <<'PY'
+          import os,struct,shutil
+          size=os.path.getsize('/tmp/cl-fat.raw')//512
+          mbr=bytearray(512)
+          mbr[440:444]=os.urandom(4)
+          mbr[446:462]=struct.pack('<B3sB3sII',0,bytes([32,33,0]),12,bytes([254,255,255]),2048,size)
+          mbr[510:512]=b'\x55\xaa'
+          with open('/tmp/cl.raw','wb') as f:
+              f.write(mbr);f.seek(2048*512)
+              with open('/tmp/cl-fat.raw','rb') as src:shutil.copyfileobj(src,f)
+          PY
+          qemu-img convert -f raw -O qcow2 /tmp/cl.raw dist/Windows-GPU-R13.1-OpenCL.qcow2
+          qemu-img check dist/Windows-GPU-R13.1-OpenCL.qcow2
+          qemu-img compare -f raw -F qcow2 /tmp/cl.raw dist/Windows-GPU-R13.1-OpenCL.qcow2
+          qemu-img convert -f qcow2 -O raw dist/Windows-GPU-R13.1-OpenCL.qcow2 /tmp/check.raw
+          mcopy -s -i /tmp/check.raw@@1048576 ::/R13OpenCL recovered/
+          diff -r payload/R13OpenCL recovered/R13OpenCL
+          cd dist
+          sha256sum Windows-GPU-R13.1-OpenCL.qcow2 > SHA256SUMS.txt
+      - uses: actions/upload-artifact@v4
+        with:
+          name: r131-opencl-disk
+          path: dist/*
+          if-no-files-found: error
+      - uses: softprops/action-gh-release@v2
+        with:
+          tag_name: r13.1-native-opencl
+          target_commitish: ${{ github.sha }}
+          name: R13.1 experimental native OpenCL installer (QCOW2)
+          prerelease: true
+          body: |
+            Native ARM64 sidecar only. Existing R12.2 driver and system loader required.
+            Direct and system-loader OpenCL compute, including temporary registry discovery, passed 256/256 on reference device.
+            Permanent installation and rollback still require device validation.
+            No replacement of Windows DLLs, Vulkan, kernel drivers, or boot policy.
+            Attach as secondary disk R131_CL and follow README.txt.
+          files: dist/*
+          fail_on_unmatched_files: true
