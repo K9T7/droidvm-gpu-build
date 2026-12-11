@@ -9,7 +9,7 @@ def machine(data):
     require(data[off:off+4]==b'PE\0\0','invalid PE')
     return struct.unpack_from('<H',data,off+4)[0]
 root=P('R14Probe');root.mkdir()
-for arch in ('x64','x86'):(root/arch).mkdir()
+for arch in ('x64',):(root/arch).mkdir()
 for fam,fn,digest in (
     ('opengl','gl.zip','82f487cbbeb379969aacdbafbbb875bb72805fbeec5f7d8cf33c8309e738b1a3'),
     ('opencl','cl.zip','b12f5734897e64ff76771138ca68403dd1fe4d52e75841cb40405fd7214cf592')):
@@ -23,7 +23,7 @@ for fam,fn,digest in (
             require(hashlib.sha256(z.read(n)).hexdigest()==i['sha256'],'file hash '+n)
         if fam=='opengl':require(m['sources']['mesa']=='d69aa548d973d6f0135c2f8222af4e9c4d22ad1b','Mesa source')
         else:require(m['sources']['clvk']=='147b42342ed6cfeb1c41dd3e0db72ae953ad0d27','clvk source')
-        for arch,pe in (('x64',0x8664),('x86',0x14c)):
+        for arch,pe in (('x64',0x8664),):
             if fam=='opengl':
                 chosen={f'{s}_{arch}.dll' for s in ('viogpu_gl','viogpu_egl','viogpu_gles1','viogpu_gles2','viogpu_gl_vk','viogpu_gl_loader')}|{f'gles-probe-{arch}.exe'}
             else:
@@ -35,11 +35,22 @@ for fam,fn,digest in (
                 require(machine(data)==expected,'wrong PE machine '+n)
                 dest=root/arch/n;require(not dest.exists(),'collision '+n);dest.write_bytes(data)
         (root/(fam+'-receipt.json')).write_text(json.dumps(m,indent=2))
-for arch,pe in (('x64',0x8664),('x86',0x14c)):
+for arch,pe in (('x64',0x8664),):
     src=P('compiled')/f'r14-probe-{arch}.exe'
     require(machine(src.read_bytes())==pe,'new probe PE mismatch')
     shutil.copy2(src,root/arch/src.name)
     (root/arch/'private-turnip.json').write_text(json.dumps({'file_format_version':'1.0.0','ICD':{'api_version':'1.4.304','library_path':f'.\\viogpu_gl_vk_{arch}.dll'}},indent=2))
+# Replace ONLY the private x64 Vulkan ICD with the pinned R12.2 transport build.
+aligned=P('aligned')/'vulkan_freedreno.dll'
+data=aligned.read_bytes()
+require(machine(data)==0x8664,'aligned ICD must be AMD64')
+require(b'A830-R4-SYNC host queue wait failed' in data,'R4 synchronization patch absent')
+receipt=json.loads((P('aligned')/'receipt.json').read_text())
+require(receipt['mesa']=='1d9ddc7649aa373fe5d6521c6504bf924e6a7aea' and receipt['sha256']==sha(aligned),'aligned build provenance')
+shutil.copy2(aligned,root/'x64'/'viogpu_gl_vk_x64.dll')
+shutil.copy2(P('aligned')/'receipt.json',root/'aligned-turnip-receipt.json')
+manifest=root/'x64'/'private-turnip.json'
+manifest.write_text(json.dumps({'file_format_version':'1.0.0','ICD':{'api_version':'1.4.358','library_path':'.\\viogpu_gl_vk_x64.dll'}},indent=2))
 for n in ('Test-R14.ps1','README.txt'):shutil.copy2(P('r14-multiarch')/n,root/n)
-(root/'manifest.json').write_text(json.dumps({'kind':'r14-isolated-multiarch','files':{p.relative_to(root).as_posix():sha(p) for p in sorted(root.rglob('*')) if p.is_file()}},indent=2))
+(root/'manifest.json').write_text(json.dumps({'kind':'r14.1-x64-aligned','files':{p.relative_to(root).as_posix():sha(p) for p in sorted(root.rglob('*')) if p.is_file()}},indent=2))
 print('PASS exact source artifacts, SHA256, PE machines and isolated payload')

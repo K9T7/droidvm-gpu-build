@@ -1,5 +1,5 @@
 param(
-    [ValidateSet('x64','x86')][string]$Arch='x64',
+    [ValidateSet('x64')][string]$Arch='x64',
     [ValidateSet('Vulkan','OpenCL','GLES1','GLES2','All')][string]$Test='All'
 )
 $ErrorActionPreference='Stop'
@@ -8,14 +8,14 @@ $p=New-Object Security.Principal.WindowsPrincipal([Security.Principal.WindowsIde
 if ($p.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)) {throw 'Run without elevation: Vulkan ignores ICD overrides for elevated processes.'}
 $root=$PSScriptRoot
 $m=Get-Content "$root\manifest.json" -Raw|ConvertFrom-Json
-if ($m.kind -ne 'r14-isolated-multiarch') {throw 'Wrong disk'}
+if ($m.kind -ne 'r14.1-x64-aligned') {throw 'Wrong disk'}
 foreach ($e in $m.files.PSObject.Properties) {
     if ((Get-FileHash -LiteralPath (Join-Path $root $e.Name) -Algorithm SHA256).Hash -ne $e.Value) {throw "Hash mismatch: $($e.Name)"}
 }
 $gpu=@(Get-CimInstance Win32_VideoController|Where-Object {$_.Name -like '*Adreno 830*' -and $_.DriverVersion -eq '20.15.3.0' -and $_.Status -eq 'OK'})
 if($gpu.Count -ne 1){throw 'Expected working R13 Unified 20.15.3.0'}
 $dir=Join-Path $root $Arch
-$log=Join-Path $env:TEMP "DroidVM-R14-$Arch.txt"
+$log=Join-Path $env:TEMP "DroidVM-R141-$Arch.txt"
 $gpu|Format-List Name,DriverVersion,Status|Out-String|Set-Content -LiteralPath $log
 $names=@('VK_DRIVER_FILES','VK_ICD_FILENAMES','VK_ADD_DRIVER_FILES','VK_LOADER_DRIVERS_SELECT','VK_LOADER_DRIVERS_DISABLE','VK_LOADER_DEBUG','GALLIUM_DRIVER','MESA_LOADER_DRIVER_OVERRIDE','OCL_ICD_FILENAMES','OCL_ICD_VENDORS','VK_INSTANCE_LAYERS','VK_LAYER_PATH','VK_ADD_LAYER_PATH')
 $saved=@{}
@@ -23,7 +23,7 @@ foreach($n in $names){$saved[$n]=[Environment]::GetEnvironmentVariable($n,'Proce
 $tests=if($Test -eq 'All'){@('Vulkan','OpenCL','GLES1','GLES2')}else{@($Test)}
 $bad=0
 try {
-    foreach($n in $names){[Environment]::SetEnvironmentVariable($n,$null,'Process')}
+    foreach($n in $names){Remove-Item -LiteralPath "Env:$n" -ErrorAction SilentlyContinue}
     $env:VK_DRIVER_FILES=Join-Path $dir 'private-turnip.json'
     $env:VK_ICD_FILENAMES=$env:VK_DRIVER_FILES
     $env:VK_LOADER_DEBUG='error,warn,driver'
@@ -66,9 +66,9 @@ try {
         Write-Host $line;Add-Content $log $line
     }
 } finally {
-    foreach($n in $names){[Environment]::SetEnvironmentVariable($n,$saved[$n],'Process')}
+    foreach($n in $names){if($null -eq $saved[$n]){Remove-Item -LiteralPath "Env:$n" -ErrorAction SilentlyContinue}else{[Environment]::SetEnvironmentVariable($n,$saved[$n],'Process')}}
 }
-$summary=Get-Content $log|Select-String '^(RESULT |ARCH=|GPU=|MODULE=|GL_RENDERER=|GL_VERSION=|VULKAN_QUEUE_FILL_PASS|OPENCL_GPU_COMPUTE_PASS|PASS --gles|FAIL |LOAD_ERROR=|center RGBA=)'
+$summary=Get-Content $log|Select-String '^(RESULT |ARCH=|IMAGE_MACHINE=|GPU=|MODULE=|GL_RENDERER=|GL_VERSION=|VULKAN_QUEUE_FILL_PASS|OPENCL_GPU_COMPUTE_PASS|PASS --gles|FAIL |LOAD_ERROR=|center RGBA=)'
 $summary|Out-Host
 try{$summary|Out-String -Width 300|Set-Clipboard}catch{}
 Write-Host "LOG=$log"

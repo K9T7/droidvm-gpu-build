@@ -36,7 +36,9 @@ static HMODULE load(const std::wstring& root,const std::wstring& name) {
 static void verifyModule(const std::wstring& root,const std::wstring& name) {
     HMODULE m=GetModuleHandleW(name.c_str());
     std::vector<wchar_t> p(32768);
-    check(m && GetModuleFileNameW(m,p.data(),DWORD(p.size())) && !_wcsicmp(p.data(),file(root,name).c_str()),"unexpected module identity");
+    check(m && GetModuleFileNameW(m,p.data(),DWORD(p.size())),"missing module");
+    std::vector<wchar_t> normalized(32768);
+    check(GetFullPathNameW(p.data(),DWORD(normalized.size()),normalized.data(),nullptr) && !_wcsicmp(normalized.data(),file(root,name).c_str()),"unexpected module identity");
     std::printf("MODULE=%ls\n",p.data());
 }
 template<class T> static T sym(HMODULE m,const char* s) {
@@ -145,7 +147,17 @@ int wmain(int argc,wchar_t** argv) {
     try {
         check(argc==3,"usage: --vulkan|--opencl <absolute payload path>");
         check(native==IMAGE_FILE_MACHINE_ARM64,"expected Windows ARM64 guest");
-        check(proc==(!wcscmp(suffix,L"x64")?IMAGE_FILE_MACHINE_AMD64:IMAGE_FILE_MACHINE_I386),"wrong emulated architecture");
+        // Windows ARM64 can report UNKNOWN for x64 processes, which use the
+        // 64-bit system view. The build PE machine is checked independently.
+        // Validate the running executable's PE header, not only WOW64 state.
+        auto image=reinterpret_cast<const unsigned char*>(GetModuleHandleW(nullptr));
+        auto dos=reinterpret_cast<const IMAGE_DOS_HEADER*>(image);
+        check(dos && dos->e_magic==IMAGE_DOS_SIGNATURE && dos->e_lfanew>0,"process PE DOS");
+        auto pe=reinterpret_cast<const IMAGE_NT_HEADERS*>(image+dos->e_lfanew);
+        const USHORT expected=!wcscmp(suffix,L"x64")?IMAGE_FILE_MACHINE_AMD64:IMAGE_FILE_MACHINE_I386;
+        check(pe->Signature==IMAGE_NT_SIGNATURE && pe->FileHeader.Machine==expected,"process PE machine");
+        check(proc==expected || (expected==IMAGE_FILE_MACHINE_AMD64 && proc==IMAGE_FILE_MACHINE_UNKNOWN),"wrong emulated architecture");
+        std::printf("IMAGE_MACHINE=0x%x ARCH_CHECK_PASS\n",pe->FileHeader.Machine);
         std::vector<wchar_t> path(32768);check(GetFullPathNameW(argv[2],DWORD(path.size()),path.data(),nullptr)!=0,"payload path");
         if(!wcscmp(argv[1],L"--vulkan"))vulkan(path.data());else if(!wcscmp(argv[1],L"--opencl"))opencl(path.data());else check(false,"unknown test");
         return 0;
