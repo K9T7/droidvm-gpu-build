@@ -1,6 +1,38 @@
 # R12 installer hotfix. Driver bytes and Windows trust policy are unchanged.
 param([string]$Dir = $PSScriptRoot)
 $ErrorActionPreference = 'Stop'
+# Native 64-bit registry view; never recreate an existing vendor key.
+function Move-DroidVMOpenCLVendor {
+    param([string]$OldIcd,[string]$NewIcd)
+    $baseKey=[Microsoft.Win32.RegistryKey]::OpenBaseKey([Microsoft.Win32.RegistryHive]::LocalMachine,[Microsoft.Win32.RegistryView]::Registry64)
+    $key=$null
+    try {
+        $key=$baseKey.OpenSubKey('SOFTWARE\Khronos\OpenCL\Vendors',$true)
+        if (!$key) {throw 'Existing OpenCL Vendors key missing; refusing to recreate it.'}
+        $prior=@{}
+        foreach($n in @($OldIcd,$NewIcd)){
+            $present=$key.GetValueNames() -contains $n
+            if($present){
+                if($key.GetValueKind($n) -ne [Microsoft.Win32.RegistryValueKind]::DWord -or $key.GetValue($n) -ne 0){throw "Unexpected vendor entry: $n"}
+            }
+            $prior[$n]=$present
+        }
+        try {
+            $key.SetValue($NewIcd,0,[Microsoft.Win32.RegistryValueKind]::DWord)
+            $key.DeleteValue($OldIcd,$false)
+            $key.Flush()
+            if($key.GetValueKind($NewIcd) -ne [Microsoft.Win32.RegistryValueKind]::DWord -or $key.GetValue($NewIcd) -ne 0 -or $key.GetValueNames() -contains $OldIcd){throw 'OpenCL migration readback failed'}
+        } catch {
+            foreach($n in @($OldIcd,$NewIcd)){
+                if($prior[$n]){$key.SetValue($n,0,[Microsoft.Win32.RegistryValueKind]::DWord)}
+                else{$key.DeleteValue($n,$false)}
+            }
+            $key.Flush()
+            throw
+        }
+    } finally {if($key){$key.Dispose()};$baseKey.Dispose()}
+}
+
 function Test-MachineCertificate {
     param([string]$Store,[string]$Thumbprint)
     $s = New-Object System.Security.Cryptography.X509Certificates.X509Store($Store,'LocalMachine')
@@ -106,17 +138,7 @@ try {
     if (Test-Path -LiteralPath $state) {throw 'Existing unified ownership record; uninstall first.'}
     if ((Test-Path $vendorKey) -and ((Get-Item $vendorKey).GetValueNames() -contains $icd)) {throw 'Unowned OpenCL vendor entry exists.'}
     @{owner='DroidVM-R142-unified';oldIcd=$old.icd;icd=$icd;infHash=(Get-FileHash -LiteralPath $inf).Hash;catHash=(Get-FileHash -LiteralPath $cat).Hash;packages=@($packages);driverRoot=$driverRoot} | ConvertTo-Json | Set-Content -LiteralPath $state -Encoding UTF8
-    New-Item -Path $vendorKey -Force | Out-Null
-    try {
-        New-ItemProperty -Path $vendorKey -Name $icd -Value 0 -PropertyType DWord -ErrorAction Stop | Out-Null
-        Remove-ItemProperty -LiteralPath $vendorKey -Name $old.icd -ErrorAction Stop
-        $k=Get-Item $vendorKey
-        if ($k.GetValueKind($icd).ToString() -ne 'DWord' -or $k.GetValue($icd) -ne 0) {throw 'OpenCL registration readback failed.'}
-    } catch {
-        Remove-ItemProperty -LiteralPath $vendorKey -Name $icd -ErrorAction SilentlyContinue
-        New-ItemProperty -LiteralPath $vendorKey -Name $old.icd -Value 0 -PropertyType DWord -Force | Out-Null
-        throw
-    }
+    Move-DroidVMOpenCLVendor -OldIcd $old.icd -NewIcd $icd
     Write-Host "OPENCL_REGISTERED=$icd"
     Write-Host 'Hybrid OpenGL/Vulkan registered by INF when device binds; device acceptance pending.'
     # Preserve existing shader caches for R13 rollback.

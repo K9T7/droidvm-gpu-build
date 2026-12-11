@@ -99,24 +99,24 @@ jobs:
               f.write(mbr);f.seek(2048*512)
               with open('/tmp/r13-fat.raw','rb') as src:shutil.copyfileobj(src,f)
           PY
-          qemu-img convert -f raw -O qcow2 /tmp/r13.raw Windows-GPU-R14.2-Unified.qcow2
-          qemu-img check Windows-GPU-R14.2-Unified.qcow2
-          qemu-img compare -f raw -F qcow2 /tmp/r13.raw Windows-GPU-R14.2-Unified.qcow2
-          qemu-img convert -f qcow2 -O raw Windows-GPU-R14.2-Unified.qcow2 /tmp/check.raw
+          qemu-img convert -f raw -O qcow2 /tmp/r13.raw Windows-GPU-R14.2.1-Unified.qcow2
+          qemu-img check Windows-GPU-R14.2.1-Unified.qcow2
+          qemu-img compare -f raw -F qcow2 /tmp/r13.raw Windows-GPU-R14.2.1-Unified.qcow2
+          qemu-img convert -f qcow2 -O raw Windows-GPU-R14.2.1-Unified.qcow2 /tmp/check.raw
           mcopy -i /tmp/check.raw@@1048576 ::/DroidVM-GPU-Setup.exe /tmp/check.exe
           cmp DroidVM-GPU-Setup.exe /tmp/check.exe
-          sha256sum DroidVM-GPU-Setup.exe DroidVM-GPU-driver.zip Windows-GPU-R14.2-Unified.qcow2 > SHA256SUMS.txt
+          sha256sum DroidVM-GPU-Setup.exe DroidVM-GPU-driver.zip Windows-GPU-R14.2.1-Unified.qcow2 > SHA256SUMS.txt
       - uses: actions/upload-artifact@v4
         with:
           name: R142-unified-complete
           path: dist/
       - uses: softprops/action-gh-release@v2
         with:
-          tag_name: r14.2-unified-x64-candidate
+          tag_name: r14.2.1-unified-x64-installer-fix
           target_commitish: ${{ github.sha }}
-          name: R14.2 Unified ARM64 and x64 - experimental candidate
+          name: R14.2.1 Unified ARM64 and x64 - installer registry fix
           prerelease: true
           body: |
-            Experimental upgrade from R13 Unified. Exact R13 core and R14.1 tested x64 payload, hybrid Vulkan/OpenGL/OpenCL registration. No public Windows loaders replaced. x64 system loaders/WGL and native regressions still require device tests. Backup and use SimpleFB. No x86 or additional D3D claim.
+            Installer-only registry migration fix for fresh upgrades from R13 Unified. Existing partially installed R14.2 users should run the pinned repair script instead of reinstalling. Exact R13 core and R14.1 tested x64 payload, hybrid Vulkan/OpenGL/OpenCL registration. No public Windows loaders replaced. x64 system loaders/WGL and native regressions still require device tests. Backup and use SimpleFB. No x86 or additional D3D claim.
           files: dist/*
           fail_on_unmatched_files: true

@@ -10,3 +10,5 @@ In normal native ARM64 PowerShell 7 run Program Files\DroidVM-GPU-R142\probes\Te
 If failure, use SimpleFB and uninstall R14.2 only; prior R13 vendor restored.
 Keep R13 installed; do not uninstall R13 while R14.2 is active. Rollback not
 device-tested; restore backup if needed. No x86 or new Direct3D support claim.
+
+R14.2.1 installer fix: do not recreate the OpenCL vendor key. If original R14.2 already staged, use Repair-R142.ps1 instead of this installer. No graphics binary changes.

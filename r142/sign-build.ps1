@@ -25,7 +25,7 @@ foreach($p in 'stage/install.ps1','stage/uninstall.ps1','stage/probes/Test-Unifi
 $iscc=Join-Path ([Environment]::GetEnvironmentVariable('ProgramFiles(x86)')) 'Inno Setup 6\ISCC.exe'
 if (!(Test-Path $iscc)) {choco install innosetup -y --no-progress; if ($LASTEXITCODE) {throw 'Inno Setup failed'}}
 Push-Location stage
-try {& $iscc /Q /DAppVersion=14.2.0 setup.iss; if ($LASTEXITCODE) {throw 'Inno build failed'}} finally {Pop-Location}
+try {& $iscc /Q /DAppVersion=14.2.1 setup.iss; if ($LASTEXITCODE) {throw 'Inno build failed'}} finally {Pop-Location}
 New-Item -ItemType Directory dist | Out-Null
 Copy-Item stage/DroidVM-GPU-Setup.exe dist/
 Compress-Archive -Path stage/driver,stage/DroidVM-GPU-Test.cer,stage/install.ps1,stage/uninstall.ps1,stage/probes,stage/README-install.txt,stage/LICENSE.txt -DestinationPath dist/DroidVM-GPU-driver.zip
