@@ -1,6 +1,6 @@
 # R12.2 — Vulkan fix validated on REDMAGIC 10S Pro
 
-Recommended experimental external GPU package for R566 + Crosvm R13 on the reference device. Driver version 20.15.2.0, WDDM 2.0, test-signed, not WHQL. SYS/DLL bytes preserved from R12.1; Windows-relative ICD manifest corrected, INF updated and catalog regenerated.
+Historical experimental external GPU package; retained for recovery after [R13 Unified](RELEASE-R13.md). Previously recommended for R566 + Crosvm R13 on the reference device. Driver version 20.15.2.0, WDDM 2.0, test-signed, not WHQL. SYS/DLL bytes preserved from R12.1; Windows-relative ICD manifest corrected, INF updated and catalog regenerated.
 
 - [QCOW2 offline](https://github.com/K9T7/droidvm-gpu-build/releases/download/r12-vulkan-fix2-retry/Windows-GPU-R12.qcow2) — SHA-256: 0cd62be8d33d9cf3a918113dacd45fbc3bea15bae99e87d7927ccea1ab396552
 - [Setup.exe](https://github.com/K9T7/droidvm-gpu-build/releases/download/r12-vulkan-fix2-retry/DroidVM-GPU-Setup.exe) · [All checksums](https://github.com/K9T7/droidvm-gpu-build/releases/download/r12-vulkan-fix2-retry/SHA256SUMS.txt)

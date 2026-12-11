@@ -1,0 +1,28 @@
+name: Publish R13 device-validated release notes
+on:
+  push:
+    branches: [gpu-3d-build]
+    paths: ['.github/workflows/publish-r13-notes.yml']
+  workflow_dispatch:
+permissions:
+  contents: write
+jobs:
+  update:
+    runs-on: ubuntu-latest
+    env:
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Verify exact release assets and update notes only
+        run: |
+          set -euo pipefail
+          test "$GITHUB_REPOSITORY" = K9T7/droidvm-gpu-build
+          test "$(gh api repos/$GITHUB_REPOSITORY/actions/runs/48685383341 --jq .conclusion)" = success
+          test "$(gh api repos/$GITHUB_REPOSITORY/actions/runs/48685383341 --jq .head_sha)" = 50c0c1a98937b3b7277038cc73a3a118656b00d1
+          r="repos/$GITHUB_REPOSITORY/releases/tags/r13-unified-native-candidate"
+          test "$(gh api "$r" --jq '.assets[] | select(.name=="Windows-GPU-R13-Unified.qcow2") | .digest')" = sha256:3343ea663507e209944be0faab36af48a186720ed2a4eceaf30d8da9a314df3f
+          test "$(gh api "$r" --jq '.assets[] | select(.name=="DroidVM-GPU-Setup.exe") | .digest')" = sha256:37dee6055ece2f2d3fa231277890965437549763f4392f084b94589d21dfd0cb
+          test "$(gh api "$r" --jq '.assets[] | select(.name=="DroidVM-GPU-driver.zip") | .digest')" = sha256:06eb2fd246de3e6d1e06ab1403481aac33280ea3dd5af590a2545514f188b92a
+          gh release edit r13-unified-native-candidate -R "$GITHUB_REPOSITORY" --title 'R13 Unified | native ARM64 OpenGL, GLES and OpenCL validated' --prerelease --notes-file docs/RELEASE-R13.md

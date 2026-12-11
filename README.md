@@ -1,11 +1,19 @@
 # Gunyah Windows guest drivers for DroidVM
 
-> **Current recommended reference-device package / Pacote recomendado: R12.2 (20.15.2.0).** [QCOW2 offline](https://github.com/K9T7/droidvm-gpu-build/releases/download/r12-vulkan-fix2-retry/Windows-GPU-R12.qcow2) · [Setup.exe](https://github.com/K9T7/droidvm-gpu-build/releases/download/r12-vulkan-fix2-retry/DroidVM-GPU-Setup.exe) · [Checksums](https://github.com/K9T7/droidvm-gpu-build/releases/download/r12-vulkan-fix2-retry/SHA256SUMS.txt) · [Release](https://github.com/K9T7/droidvm-gpu-build/releases/tag/r12-vulkan-fix2-retry) · [Android R566 + R13](https://github.com/K9T7/DroidVM/releases/tag/r566-reference-runtime) · [Tutorial PT-BR](https://github.com/K9T7/DroidVM/blob/universal/docs/INSTALLATION.md) · [English guide](https://github.com/K9T7/DroidVM/blob/universal/docs/INSTALLATION.en.md).
+> **Current recommended experimental package / Pacote recomendado: R13 Unified (20.15.3.0).** [QCOW2 offline](https://github.com/K9T7/droidvm-gpu-build/releases/download/r13-unified-native-candidate/Windows-GPU-R13-Unified.qcow2) · [Setup.exe](https://github.com/K9T7/droidvm-gpu-build/releases/download/r13-unified-native-candidate/DroidVM-GPU-Setup.exe) · [Checksums](https://github.com/K9T7/droidvm-gpu-build/releases/download/r13-unified-native-candidate/SHA256SUMS.txt) · [Release](https://github.com/K9T7/droidvm-gpu-build/releases/tag/r13-unified-native-candidate) · [Android R566 + host R13](https://github.com/K9T7/DroidVM/releases/tag/r566-reference-runtime).
 >
-> Installation, automatic Vulkan ICD discovery, Adreno 830 enumeration and Vulkan Cube rendering confirmed on REDMAGIC 10S Pro. Test-signed, experimental, not WHQL; other devices unverified. R12.1 pixel tests passed; R12.2 D3D12 creation at FL 11_0/11_1 only, native OpenGL unverified, OpenCL unavailable. [Validation and preliminary FPS](https://github.com/K9T7/DroidVM/blob/universal/docs/GPU-VALIDATION.md). Use external R12.2, not old APK-embedded R12. [R12.1 rollback](https://github.com/K9T7/droidvm-gpu-build/releases/tag/r12-installer-fix1).
+> Validated 2026-12-11 on REDMAGIC 10S Pro: installed adapter OK; four installed native API probes passed (system OpenCL 256/256, system desktop WGL, GLES1.1, GLES2). Zink/Turnip hardware rendering; ES 3.2 reported. [Evidence](docs/VALIDATION-R13.md) · [Release notes](docs/RELEASE-R13.md).
 >
-> Public R12.2 package source: [0f60a61](https://github.com/K9T7/droidvm-gpu-build/tree/0f60a61b618044b35a3d039a0164473dcc0d0385). The historical experimental source branch described below is not the validated release source.
+> [Tutorial PT-BR](https://github.com/K9T7/DroidVM/blob/universal/docs/INSTALLATION.md) · [English guide](https://github.com/K9T7/DroidVM/blob/universal/docs/INSTALLATION.en.md) · [R12.2 recovery](https://github.com/K9T7/droidvm-gpu-build/releases/tag/r12-vulkan-fix2-retry). Use the external unified installer, not the old APK-embedded R12; no separate OpenCL installer needed.
+>
+> Test-signed prerelease, not WHQL. ARM64 probes only; D3D/Vulkan standalone validation from earlier builds; other devices, x64/x86, full API conformance and sustained tests pending. [Exact released source](https://github.com/K9T7/droidvm-gpu-build/tree/50c0c1a98937b3b7277038cc73a3a118656b00d1) · [Build](https://github.com/K9T7/droidvm-gpu-build/actions/runs/48685383341). The historical experimental driver branch below is not the validated R13 release source.
 
+## R13 Unified quick start
+
+1. Back up the stopped VM. Boot Windows in SimpleFB with VirtIO GPU temporarily disabled.
+2. Download the QCOW2 above, attach as secondary disk, open WINGPU_R13 and run DroidVM-GPU-Setup.exe as administrator (or download the EXE inside Windows). Roll back permanent R13.1 sidecar first, if installed.
+3. Fully shut down Windows, enable VirtIO GPU Native Context DRM/KGSL, then boot. Verify version 20.15.3.0.
+4. Run the included native ARM64 PowerShell 7 probes from Program Files\\DroidVM-GPU-R13\\probes (OpenCL, OpenGL, GLES1, GLES2). See [full tutorial](https://github.com/K9T7/DroidVM/blob/universal/docs/INSTALLATION.md).
 
 This fork ports the Windows guest drivers to the **Gunyah protected VM**
 platform (DroidVM: Windows 11 ARM64 running under crosvm + the Gunyah
