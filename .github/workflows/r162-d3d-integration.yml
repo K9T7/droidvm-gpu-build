@@ -1,0 +1,108 @@
+name: R16.2 experimental Direct3D integration
+on:
+  push:
+    branches: [work/r16.2-d3d-integration]
+    paths: ['r162/**', '.github/workflows/r162-d3d-integration.yml']
+  workflow_dispatch:
+permissions:
+  actions: read
+  contents: write
+jobs:
+  package:
+    runs-on: windows-2022
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Fetch exact R15.3 and R16.1 artifacts
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $ErrorActionPreference='Stop'
+          gh release download r15.3-unified-validation -R K9T7/droidvm-gpu-build -p DroidVM-GPU-driver.zip
+          if($LASTEXITCODE){throw 'R15.3 download failed'}
+          Rename-Item DroidVM-GPU-driver.zip baseline.zip
+          gh release download r16-direct3d-baseline -R K9T7/droidvm-gpu-build -p DroidVM-R16-Direct3D.zip
+          if($LASTEXITCODE){throw 'R16 probes download failed'}
+          Rename-Item DroidVM-R16-Direct3D.zip d3d-probes.zip
+          foreach($item in @('d3d11-x64:16562064019','d3d11-x86:16561039867','d3d12-x64:16560699454','d3d12-x86:16560779321')){
+            $name,$id=$item.Split(':')
+            $meta=gh api "repos/K9T7/droidvm-gpu-build/actions/artifacts/$id" | ConvertFrom-Json
+            if($LASTEXITCODE -or $meta.expired -or $meta.workflow_run.id -ne 48860536692 -or $meta.name -ne "r161-$name-unsigned"){throw "Artifact identity mismatch: $name"}
+            cmd /d /c "gh api repos/K9T7/droidvm-gpu-build/actions/artifacts/$id/zip > $name.zip"
+            if($LASTEXITCODE){throw "Download failed: $name"}
+          }
+      - name: Build ARM64X DDI dispatch proxies
+        shell: powershell
+        run: ./r162/build-proxy.ps1
+      - name: Compose exact baseline plus new Direct3D binaries
+        shell: pwsh
+        run: |
+          python r162/prepare.py
+          if($LASTEXITCODE){throw 'Composition failed'}
+      - name: Locate WDK tools
+        shell: pwsh
+        run: ./scripts/r12-vulkan-tools.ps1
+      - name: Verify catalog and compile experimental installer
+        shell: pwsh
+        run: ./r162/sign-build.ps1
+      - uses: actions/upload-artifact@v4
+        with:
+          name: R162-experimental-package
+          path: dist/
+          if-no-files-found: error
+  disk:
+    needs: package
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: R162-experimental-package
+          path: dist
+      - name: Verify and assemble offline QCOW2
+        run: |
+          set -euo pipefail
+          cd dist
+          sed -i 's/\r$//' SHA256SUMS.txt
+          sha256sum -c SHA256SUMS.txt
+          sudo apt-get update -q
+          sudo apt-get install -y qemu-utils dosfstools mtools
+          truncate -s 512M /tmp/r13-fat.raw
+          mkfs.fat -F 32 -h 2048 -n WINGPU_R162 /tmp/r13-fat.raw
+          mcopy -i /tmp/r13-fat.raw DroidVM-GPU-Setup.exe ::/
+          python3 - <<'PY'
+          import os,struct,shutil
+          size=os.path.getsize('/tmp/r13-fat.raw')//512
+          mbr=bytearray(512)
+          mbr[440:444]=os.urandom(4)
+          mbr[446:462]=struct.pack('<B3sB3sII',0,bytes([32,33,0]),12,bytes([254,255,255]),2048,size)
+          mbr[510:512]=b'\x55\xaa'
+          with open('/tmp/r13.raw','wb') as f:
+              f.write(mbr);f.seek(2048*512)
+              with open('/tmp/r13-fat.raw','rb') as src:shutil.copyfileobj(src,f)
+          PY
+          qemu-img convert -f raw -O qcow2 /tmp/r13.raw Windows-GPU-R16.2-Experimental.qcow2
+          qemu-img check Windows-GPU-R16.2-Experimental.qcow2
+          qemu-img compare -f raw -F qcow2 /tmp/r13.raw Windows-GPU-R16.2-Experimental.qcow2
+          qemu-img convert -f qcow2 -O raw Windows-GPU-R16.2-Experimental.qcow2 /tmp/check.raw
+          mcopy -i /tmp/check.raw@@1048576 ::/DroidVM-GPU-Setup.exe /tmp/check.exe
+          cmp DroidVM-GPU-Setup.exe /tmp/check.exe
+          sha256sum DroidVM-GPU-Setup.exe DroidVM-GPU-driver.zip Windows-GPU-R16.2-Experimental.qcow2 > SHA256SUMS.txt
+      - uses: actions/upload-artifact@v4
+        with:
+          name: R162-experimental-complete
+          path: dist/
+      - uses: softprops/action-gh-release@v2
+        with:
+          tag_name: r16.2-d3d-experimental
+          target_commitish: ${{ github.sha }}
+          name: R16.2 Direct3D integration - experimental
+          prerelease: true
+          body: |
+            Experimental clean-test-VM package. New x64/x86 UMDs and ARM64X dispatch; existing R15.3 binaries unchanged. New catalog. Hardware validation pending; stable R15.3 remains the recommended version.
+          files: dist/*
+          fail_on_unmatched_files: true
