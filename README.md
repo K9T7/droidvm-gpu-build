@@ -1,19 +1,20 @@
 # Gunyah Windows guest drivers for DroidVM
 
-> **Current recommended experimental package / Pacote recomendado: R13 Unified (20.15.3.0).** [QCOW2 offline](https://github.com/K9T7/droidvm-gpu-build/releases/download/r13-unified-native-candidate/Windows-GPU-R13-Unified.qcow2) · [Setup.exe](https://github.com/K9T7/droidvm-gpu-build/releases/download/r13-unified-native-candidate/DroidVM-GPU-Setup.exe) · [Checksums](https://github.com/K9T7/droidvm-gpu-build/releases/download/r13-unified-native-candidate/SHA256SUMS.txt) · [Release](https://github.com/K9T7/droidvm-gpu-build/releases/tag/r13-unified-native-candidate) · [Android R566 + host R13](https://github.com/K9T7/DroidVM/releases/tag/r566-reference-runtime).
+> **Stable reference / Versão estável de referência: R15.3 Unified (20.15.5.0).** [QCOW2 offline](https://github.com/K9T7/droidvm-gpu-build/releases/download/r15.3-unified-validation/Windows-GPU-R15.3-Unified.qcow2) · [Setup.exe](https://github.com/K9T7/droidvm-gpu-build/releases/download/r15.3-unified-validation/DroidVM-GPU-Setup.exe) · [Checksums](https://github.com/K9T7/droidvm-gpu-build/releases/download/r15.3-unified-validation/SHA256SUMS.txt) · [Release](https://github.com/K9T7/droidvm-gpu-build/releases/tag/r15.3-unified-validation).
 >
-> Validated 2026-12-11 on REDMAGIC 10S Pro: installed adapter OK; four installed native API probes passed (system OpenCL 256/256, system desktop WGL, GLES1.1, GLES2). Zink/Turnip hardware rendering; ES 3.2 reported. [Evidence](docs/VALIDATION-R13.md) · [Release notes](docs/RELEASE-R13.md).
+> Validated 2026-12-11 on REDMAGIC 10S Pro: 15/15 tests, all EXIT_CODE=0. Vulkan 1.4.358, system OpenCL, desktop WGL and installed private GLES1/2 on ARM64, x64 and x86. [Evidence](docs/VALIDATION-R15.3.md) · [Release notes](docs/RELEASE-R15.3.md).
 >
-> [Tutorial PT-BR](https://github.com/K9T7/DroidVM/blob/universal/docs/INSTALLATION.md) · [English guide](https://github.com/K9T7/DroidVM/blob/universal/docs/INSTALLATION.en.md) · [R12.2 recovery](https://github.com/K9T7/droidvm-gpu-build/releases/tag/r12-vulkan-fix2-retry). Use the external unified installer, not the old APK-embedded R12; no separate OpenCL installer needed.
+> [Tutorial PT-BR](https://github.com/K9T7/DroidVM/blob/universal/docs/INSTALLATION.md) · [English guide](https://github.com/K9T7/DroidVM/blob/universal/docs/INSTALLATION.en.md). No previous GPU driver or repair download required. Older GPU releases are superseded, retained for build reproducibility and recovery.
 >
-> Test-signed prerelease, not WHQL. ARM64 probes only; D3D/Vulkan standalone validation from earlier builds; other devices, x64/x86, full API conformance and sustained tests pending. [Exact released source](https://github.com/K9T7/droidvm-gpu-build/tree/50c0c1a98937b3b7277038cc73a3a118656b00d1) · [Build](https://github.com/K9T7/droidvm-gpu-build/actions/runs/48685383341). The historical experimental driver branch below is not the validated R13 release source.
+> Test-signed, not WHQL. R15.1 clean install and R15.3 diagnostics on the identical signed package were device-tested. Fresh installation of the R15.3 EXE itself, rollback, current D3D, broader hardware and prolonged stability remain pending. [Exact release source](https://github.com/K9T7/droidvm-gpu-build/tree/50fdb96590949e4fcc57c3ef8a606e876f1b20a6) · [Build](https://github.com/K9T7/droidvm-gpu-build/actions/runs/48811017066). The default branch's experimental driver source below is not the validated release source.
 
-## R13 Unified quick start
+## R15.3 quick start
 
-1. Back up the stopped VM. Boot Windows in SimpleFB with VirtIO GPU temporarily disabled.
-2. Download the QCOW2 above, attach as secondary disk, open WINGPU_R13 and run DroidVM-GPU-Setup.exe as administrator (or download the EXE inside Windows). Roll back permanent R13.1 sidecar first, if installed.
-3. Fully shut down Windows, enable VirtIO GPU Native Context DRM/KGSL, then boot. Verify version 20.15.3.0.
-4. Run the included native ARM64 PowerShell 7 probes from Program Files\\DroidVM-GPU-R13\\probes (OpenCL, OpenGL, GLES1, GLES2). See [full tutorial](https://github.com/K9T7/DroidVM/blob/universal/docs/INSTALLATION.md).
+1. Back up the stopped VM. Boot Windows in SimpleFB.
+2. Attach the external QCOW2, open WINGPU_R153 and run DroidVM-GPU-Setup.exe as administrator. No previous driver installation required on a compatible clean guest.
+3. Fully shut down Windows and enable VirtIO GPU Native Context DRM/KGSL. Verify version 20.15.5.0 and status OK.
+4. Run Test-GPU.cmd in Program Files\DroidVM-GPU-R151\probes non-elevated with VirtIO active. Windows PowerShell 5.1 or 7; log %TEMP%\DroidVM-R153.txt.
+5. If version 20.15.5.0 already works, do not reinstall. Extract the [diagnostic ZIP](https://github.com/K9T7/droidvm-gpu-build/releases/download/r15.3-unified-validation/DroidVM-R15.3-Probes.zip) instead.
 
 This fork ports the Windows guest drivers to the **Gunyah protected VM**
 platform (DroidVM: Windows 11 ARM64 running under crosvm + the Gunyah
