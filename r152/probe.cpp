@@ -59,15 +59,13 @@ static HMODULE systemLoader(const wchar_t* name) {
     std::vector<wchar_t> path(32768),expected(32768),mapped(32768),finalPath(32768);
     DWORD n=GetModuleFileNameW(m,path.data(),DWORD(path.size()));
     check(n && n<path.size(),"loader module path");
-    UINT k=0;
-    if(!wcscmp(suffix,L"x86")) {
-        using WowDir2=UINT (WINAPI*)(LPWSTR,UINT,USHORT);
-        auto f=reinterpret_cast<WowDir2>(GetProcAddress(GetModuleHandleW(L"kernel32.dll"),"GetSystemWow64Directory2W"));
-        if(f) k=f(expected.data(),UINT(expected.size()),IMAGE_FILE_MACHINE_I386);
-        if(!k) k=GetSystemWow64DirectoryW(expected.data(),UINT(expected.size()));
-    } else k=GetSystemDirectoryW(expected.data(),UINT(expected.size()));
-    check(k && k<expected.size(),"loader system directory");
-    const auto wanted=file(expected.data(),name);
+    // Windows system root is independent of WOW64 logical path reporting.
+    // SysWOW64 is the physical I386 system directory on AMD64 and ARM64.
+    UINT k=GetSystemWindowsDirectoryW(expected.data(),UINT(expected.size()));
+    check(k && k<expected.size() && expected[0],"Windows system root");
+    const std::wstring windows(expected.data());
+    check(windows.size()>3 && windows[1]==L':' && windows[2]==L'\\',"absolute Windows system root");
+    const auto wanted=file(file(windows,!wcscmp(suffix,L"x86")?L"SysWOW64":L"System32"),name);
     std::printf("SYSTEM_LOADER_REPORTED=%ls\nSYSTEM_LOADER_EXPECTED=%ls\n",path.data(),wanted.c_str());
     // Compare the actual image mapping (NT path) against the opened system file.
     // GetModuleFileName may report a logical System32 path for a WOW64 image.
