@@ -1,0 +1,151 @@
+name: R16.3 upgrade candidate
+on:
+  push:
+    branches: [work/r16.3-upgrade]
+    paths: ['r163/**', '.github/workflows/r163-upgrade.yml']
+  workflow_dispatch:
+permissions:
+  contents: read
+  actions: read
+jobs:
+  package:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: R162-experimental-package
+          path: baseline
+          repository: K9T7/droidvm-gpu-build
+          run-id: 48878007299
+          github-token: ${{ github.token }}
+      - name: Verify baseline and compose installer
+        shell: pwsh
+        run: |
+          $ErrorActionPreference='Stop'
+          foreach($line in Get-Content baseline/SHA256SUMS.txt){
+            if($line -notmatch '^([a-fA-F0-9]{64})\s+([^\\/]+)$'){throw "Invalid hash manifest: $line"}
+            $expected=$Matches[1];$file=$Matches[2]
+            if((Get-FileHash (Join-Path baseline $file)).Hash -ne $expected){throw "Baseline mismatch: $file"}
+          }
+          Expand-Archive baseline/DroidVM-GPU-driver.zip stage
+          $before=@{}
+          Get-ChildItem stage/driver -File | ForEach-Object {$before[$_.Name]=(Get-FileHash $_.FullName).Hash}
+          $before['certificate']=(Get-FileHash stage/DroidVM-GPU-Test.cer).Hash
+          Rename-Item stage/install.ps1 clean-install.ps1
+          Rename-Item stage/uninstall.ps1 clean-uninstall.ps1
+          Copy-Item r163/Upgrade.ps1 stage/Upgrade.ps1
+          @'
+          param([string]$Dir=$PSScriptRoot)
+          $ErrorActionPreference='Stop'
+          if(Test-Path (Join-Path $env:ProgramFiles 'DroidVM-GPU-R162\registration.json')){throw 'Existing standalone R16.2 not supported by this candidate'}
+          if(Test-Path (Join-Path $env:ProgramFiles 'DroidVM-GPU-R151\registration.json')){
+              & (Join-Path $Dir 'Upgrade.ps1') -Mode Install -Dir $Dir
+          }else{
+              & (Join-Path $Dir 'clean-install.ps1') -Dir $Dir
+          }
+          exit $LASTEXITCODE
+          '@ | Set-Content stage/install.ps1
+          @'
+          param([string]$Dir=$PSScriptRoot)
+          $ErrorActionPreference='Stop'
+          if(Test-Path (Join-Path $Dir 'upgrade.json')){
+              & (Join-Path $Dir 'Upgrade.ps1') -Mode Rollback -Dir $Dir
+          }elseif(Test-Path (Join-Path $Dir 'registration.json')){
+              & (Join-Path $Dir 'clean-uninstall.ps1') -Dir $Dir
+          }else{
+              Write-Host 'No owned installation state. Verify prior driver separately.'
+              exit 0
+          }
+          exit $LASTEXITCODE
+          '@ | Set-Content stage/uninstall.ps1
+          $iss=Get-Content r162/setup.iss -Raw
+          $iss=$iss.Replace('A162A2A5-27DF-43D9-9DF4-2FD4A16B0002','A163A2A5-27DF-43D9-9DF4-2FD4A16B0003').Replace('DroidVM-GPU-R162','DroidVM-GPU-R163').Replace('R16.2','R16.3')
+          $iss=$iss.Replace('or FileExists(ExpandConstant(''{commonpf}\DroidVM-GPU-R151\registration.json''))','or FileExists(ExpandConstant(''{app}\upgrade.json'')) or FileExists(ExpandConstant(''{commonpf}\DroidVM-GPU-R162\registration.json''))')
+          $iss=$iss.Replace('Existing driver installation. R16.3 is clean-test-VM only; keep the R15.3 stable VM.','Existing or unsupported installation. Roll back before retry.')
+          $iss=$iss.Replace('Source: "README-install.txt"','Source: "Upgrade.ps1"; DestDir: "{app}"; Flags: ignoreversion' + [Environment]::NewLine + 'Source: "clean-install.ps1"; DestDir: "{app}"; Flags: ignoreversion' + [Environment]::NewLine + 'Source: "clean-uninstall.ps1"; DestDir: "{app}"; Flags: ignoreversion' + [Environment]::NewLine + 'Source: "README-install.txt"')
+          $iss | Set-Content stage/setup.iss
+          @'
+          R16.3 installer candidate; unchanged R16.2 graphics driver 20.16.2.0.
+          Supports a fresh test VM or a standalone R15.3 (20.15.5.0) test clone.
+          Back up the powered-off Windows disk. Boot in SimpleFB before installing.
+          The upgrade retains the prior driver and exports its package before staging.
+          It migrates both OpenCL registry views. Full shutdown then enable VirtIO.
+          Verify actual driver version and all 27 probes before accepting the upgrade.
+          Rollback: boot SimpleFB, uninstall R16.3, shut down, enable VirtIO and verify R15.3.
+          Do not uninstall R15.3 while R16.3 is active.
+          Logs: ProgramData\DroidVM-GPU\R163-upgrade.log or install.log.
+          Experimental: upgrade and rollback not yet validated on device.
+          '@ | Set-Content stage/README-install.txt
+          Get-ChildItem stage -Recurse -Filter *.ps1 | ForEach-Object {
+            $tokens=$null;$errors=$null
+            [void][System.Management.Automation.Language.Parser]::ParseFile($_.FullName,[ref]$tokens,[ref]$errors)
+            if($errors.Count){throw "$($_.FullName): $($errors -join '; ')"}
+          }
+          foreach($f in Get-ChildItem stage/driver -File){
+            if((Get-FileHash $f.FullName).Hash -ne $before[$f.Name]){throw "Driver changed: $($f.Name)"}
+          }
+          if((Get-FileHash stage/DroidVM-GPU-Test.cer).Hash -ne $before['certificate']){throw 'Certificate changed'}
+          $before | ConvertTo-Json | Set-Content stage/driver-receipt.json
+          Write-Host 'PASS: original R16.2 signed driver and certificate preserved byte for byte'
+      - name: Build installer only
+        shell: pwsh
+        run: |
+          $ErrorActionPreference='Stop'
+          $iscc=Join-Path ([Environment]::GetEnvironmentVariable('ProgramFiles(x86)')) 'Inno Setup 6\ISCC.exe'
+          if(!(Test-Path $iscc)){choco install innosetup -y --no-progress;if($LASTEXITCODE){throw 'Inno installation failed'}}
+          Push-Location stage
+          try {& $iscc /Q /DAppVersion=16.3.0 setup.iss;if($LASTEXITCODE){throw 'Installer compile failed'}}finally{Pop-Location}
+          New-Item -ItemType Directory dist | Out-Null
+          Copy-Item stage/DroidVM-GPU-Setup.exe,stage/driver-receipt.json dist/
+          Compress-Archive -Path stage/driver,stage/DroidVM-GPU-Test.cer,stage/Vendor.ps1,stage/install.ps1,stage/uninstall.ps1,stage/clean-install.ps1,stage/clean-uninstall.ps1,stage/Upgrade.ps1,stage/probes,stage/README-install.txt,stage/LICENSE.txt -DestinationPath dist/DroidVM-GPU-driver.zip
+          Get-ChildItem dist -File | ForEach-Object {"{0}  {1}" -f (Get-FileHash $_.FullName).Hash.ToLower(),$_.Name} | Set-Content dist/SHA256SUMS.txt
+      - uses: actions/upload-artifact@v4
+        with:
+          name: R163-upgrade-candidate
+          path: dist/
+          if-no-files-found: error
+  disk:
+    needs: package
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: R163-upgrade-candidate
+          path: dist
+      - name: Assemble and verify offline installer disk
+        run: |
+          set -euo pipefail
+          cd dist
+          sed -i 's/\r$//' SHA256SUMS.txt
+          sha256sum -c SHA256SUMS.txt
+          sudo apt-get update -q
+          sudo apt-get install -y qemu-utils dosfstools mtools
+          truncate -s 512M /tmp/r163-fat.raw
+          mkfs.fat -F 32 -h 2048 -n WINGPU_R163 /tmp/r163-fat.raw
+          mcopy -i /tmp/r163-fat.raw DroidVM-GPU-Setup.exe ::/
+          python3 - <<'PY'
+          import os,struct,shutil
+          size=os.path.getsize('/tmp/r163-fat.raw')//512
+          mbr=bytearray(512)
+          mbr[440:444]=os.urandom(4)
+          mbr[446:462]=struct.pack('<B3sB3sII',0,bytes([32,33,0]),12,bytes([254,255,255]),2048,size)
+          mbr[510:512]=b'\x55\xaa'
+          with open('/tmp/r163.raw','wb') as f:
+              f.write(mbr);f.seek(2048*512)
+              with open('/tmp/r163-fat.raw','rb') as src:shutil.copyfileobj(src,f)
+          PY
+          qemu-img convert -f raw -O qcow2 /tmp/r163.raw Windows-GPU-R16.3-Upgrade.qcow2
+          qemu-img check Windows-GPU-R16.3-Upgrade.qcow2
+          qemu-img compare -f raw -F qcow2 /tmp/r163.raw Windows-GPU-R16.3-Upgrade.qcow2
+          qemu-img convert -f qcow2 -O raw Windows-GPU-R16.3-Upgrade.qcow2 /tmp/check.raw
+          mcopy -i /tmp/check.raw@@1048576 ::/DroidVM-GPU-Setup.exe /tmp/check.exe
+          cmp DroidVM-GPU-Setup.exe /tmp/check.exe
+          sha256sum Windows-GPU-R16.3-Upgrade.qcow2 > QCOW2-SHA256.txt
+      - uses: actions/upload-artifact@v4
+        with:
+          name: R163-upgrade-disk
+          path: |
+            dist/Windows-GPU-R16.3-Upgrade.qcow2
+            dist/QCOW2-SHA256.txt
+          if-no-files-found: error
